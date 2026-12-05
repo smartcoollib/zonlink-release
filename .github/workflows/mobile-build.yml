@@ -91,6 +91,7 @@ jobs:
     needs: prepare
     if: needs.prepare.outputs.android == 'true'
     uses: ./.github/workflows/android-build.yml
+    secrets: inherit
     with:
       source_sha: ${{ inputs.source_sha }}
       publish: ${{ inputs.publish }}
@@ -105,6 +106,7 @@ jobs:
     needs: prepare
     if: needs.prepare.outputs.ios == 'true'
     uses: ./.github/workflows/ios-build.yml
+    secrets: inherit
     with:
       source_sha: ${{ inputs.source_sha }}
       publish: ${{ inputs.publish }}
@@ -116,6 +118,7 @@ jobs:
     needs: prepare
     if: needs.prepare.outputs.macos == 'true'
     uses: ./.github/workflows/macos-build.yml
+    secrets: inherit
     with:
       source_sha: ${{ inputs.source_sha }}
       publish: ${{ inputs.publish }}
@@ -127,6 +130,7 @@ jobs:
     needs: prepare
     if: needs.prepare.outputs.windows == 'true'
     uses: ./.github/workflows/windows-build.yml
+    secrets: inherit
     with:
       source_sha: ${{ inputs.source_sha }}
       publish: ${{ inputs.publish }}
