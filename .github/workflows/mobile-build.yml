@@ -1,5 +1,5 @@
 name: Client Build
-run-name: ${{ inputs.platform == 'auto' && format('Auto {0} {1}', inputs.source_branch, inputs.source_sha) || format('Client Build · {0} · {1}', inputs.platform, inputs.environment) }}
+run-name: ${{ inputs.publish && inputs.platform == 'auto' && format('Auto {0} {1}', inputs.source_branch, inputs.source_sha) || format('Client Build · {0} · {1}', inputs.platform, inputs.environment) }}
 
 on:
   workflow_dispatch:
@@ -72,7 +72,7 @@ jobs:
       macos: ${{ steps.select.outputs.macos }}
       windows: ${{ steps.select.outputs.windows }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - name: Verify source and select platforms

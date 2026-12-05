@@ -42,7 +42,7 @@ jobs:
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
       CI_SCRIPTS: apps/mobile/scripts/ci
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: smartcoollib/RusLink
           ref: ${{ inputs.source_sha }}
@@ -51,7 +51,7 @@ jobs:
           sparse-checkout: apps/mobile/
           sparse-checkout-cone-mode: false
       - name: Checkout release tooling
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           path: .release
           persist-credentials: false
@@ -82,7 +82,7 @@ jobs:
           xcodebuild -version
 
       - name: Set up Ruby and Fastlane
-        uses: ruby/setup-ruby@v1
+        uses: ruby/setup-ruby@7eaac3fe3108dfb746bef3a3c1a21344d57923c7 # v1
         with:
           ruby-version: '3.3'
           bundler: '2.4.22'
