@@ -2,6 +2,9 @@ name: Android Build
 on:
   workflow_call:
     inputs:
+      publish:
+        type: boolean
+        default: true
       source_sha:
         required: true
         type: string
@@ -81,6 +84,7 @@ jobs:
           flutter_version: ${{ vars.FLUTTER_VERSION || '3.44.6' }}
 
       - name: Send start notification
+        if: inputs.publish
         run: |
           exec 3>&1 >"$RUNNER_TEMP/client-build.log" 2>&1
           bash "$CI_SCRIPTS/wecom_notify.sh" <<EOF
@@ -213,6 +217,7 @@ jobs:
           fi
 
       - name: Upload to Qiniu and register releases
+        if: inputs.publish
         timeout-minutes: 20
         env:
           QINIU_ACCESS_KEY: ${{ secrets.QINIU_ACCESS_KEY }}
@@ -252,7 +257,7 @@ jobs:
           done
 
       - name: Send result notification
-        if: always()
+        if: inputs.publish && always()
         env:
           RESULT: ${{ job.status }}
           TARGET_ENVIRONMENT: ${{ inputs.environment }}

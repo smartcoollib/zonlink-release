@@ -2,6 +2,9 @@ name: iOS Build and TestFlight
 on:
   workflow_call:
     inputs:
+      publish:
+        type: boolean
+        default: true
       source_sha:
         required: true
         type: string
@@ -62,6 +65,7 @@ jobs:
           flutter_version: ${{ vars.FLUTTER_VERSION || '3.44.6' }}
 
       - name: Send start notification
+        if: inputs.publish
         run: |
           exec 3>&1 >"$RUNNER_TEMP/client-build.log" 2>&1
           bash "$CI_SCRIPTS/wecom_notify.sh" <<EOF
@@ -214,6 +218,7 @@ jobs:
           echo "ipa_path=$DIST_DIR/$name" >> "$GITHUB_OUTPUT"
 
       - name: Upload to TestFlight
+        if: inputs.publish
         working-directory: apps/mobile/ios
         env:
           IPA_PATH: ${{ steps.package.outputs.ipa_path }}
@@ -223,6 +228,7 @@ jobs:
           echo 'IPA 已上传 TestFlight' >> "$GITHUB_STEP_SUMMARY"
 
       - name: Register app release draft
+        if: inputs.publish
         continue-on-error: true
         env:
           TEST_RELEASE_PUBLISH_TOKEN: ${{ secrets.TEST_RELEASE_PUBLISH_TOKEN }}
@@ -234,7 +240,7 @@ jobs:
             --platform ios --status inactive --version "$BUILD_NAME" --build "$BUILD_NUMBER"
 
       - name: Send result notification
-        if: always()
+        if: inputs.publish && always()
         env:
           RESULT: ${{ job.status }}
           TARGET_ENVIRONMENT: ${{ inputs.environment }}

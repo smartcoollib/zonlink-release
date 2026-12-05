@@ -2,6 +2,9 @@ name: macOS Build
 on:
   workflow_call:
     inputs:
+      publish:
+        type: boolean
+        default: true
       source_sha:
         required: true
         type: string
@@ -65,6 +68,7 @@ jobs:
           flutter_version: ${{ vars.FLUTTER_VERSION || '3.44.6' }}
 
       - name: Send start notification
+        if: inputs.publish
         run: |
           exec 3>&1 >"$RUNNER_TEMP/client-build.log" 2>&1
           bash "$CI_SCRIPTS/wecom_notify.sh" <<EOF
@@ -122,6 +126,7 @@ jobs:
 
       # 产物只上传七牛（不再用 Actions Artifacts，免费额度满了会让整个构建失败）。
       - name: Upload to Qiniu
+        if: inputs.publish
         id: qiniu
         env:
           QINIU_ACCESS_KEY: ${{ secrets.QINIU_ACCESS_KEY }}
@@ -174,6 +179,7 @@ jobs:
       #   由管理员在 OMS 确认后启用（可同时设置强制更新）。同 build 重新打包只刷新安装包信息。
       # - store（Mac App Store）：inactive 草稿，上架后在 OMS 启用；同 build 已存在则不改动。
       - name: Register app release
+        if: inputs.publish
         continue-on-error: true
         env:
           TEST_RELEASE_PUBLISH_TOKEN: ${{ secrets.TEST_RELEASE_PUBLISH_TOKEN }}
@@ -194,7 +200,7 @@ jobs:
           exit $rc
 
       - name: Send success notification
-        if: success()
+        if: inputs.publish && success()
         env:
           VERSION: ${{ steps.build.outputs.version }}
           DMG_URL: ${{ steps.qiniu.outputs.dmg_url }}
@@ -212,7 +218,7 @@ jobs:
           EOF
 
       - name: Send failure notification
-        if: failure()
+        if: inputs.publish && failure()
         run: |
           exec 3>&1 >"$RUNNER_TEMP/client-build.log" 2>&1
           [ -f "$CI_SCRIPTS/wecom_notify.sh" ] || exit 0

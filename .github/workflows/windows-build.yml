@@ -2,6 +2,9 @@ name: Windows Build
 on:
   workflow_call:
     inputs:
+      publish:
+        type: boolean
+        default: true
       source_sha:
         required: true
         type: string
@@ -61,6 +64,7 @@ jobs:
           build_number: ${{ inputs.build_number }}
 
       - name: Send start notification
+        if: inputs.publish
         shell: bash
         run: |
           exec 3>&1 >"$RUNNER_TEMP/client-build.log" 2>&1
@@ -256,6 +260,7 @@ jobs:
       # QINIU_BUCKET；variables（可选）: QINIU_ZONE / QINIU_SAVE_DIR / CDN_BASE_URL。
       # 未配置凭证或上传失败时构建失败。
       - name: Upload to Qiniu
+        if: inputs.publish
         id: qiniu
         shell: bash
         # 两个文件各自最多 3 域名 × 2 次 × 5 分钟，正常 1 分钟内完成。
@@ -285,6 +290,7 @@ jobs:
       # 之后的更新都走应用内更新，不再单独登记 store 渠道。
       # windows-latest 只有 python（无 python3）。
       - name: Register app release
+        if: inputs.publish
         continue-on-error: true
         shell: bash
         env:
@@ -301,7 +307,7 @@ jobs:
             --download-url "$SETUP_URL"
 
       - name: Send success notification
-        if: success()
+        if: inputs.publish && success()
         shell: bash
         env:
           VERSION: ${{ steps.version.outputs.version }}
@@ -322,7 +328,7 @@ jobs:
           EOF
 
       - name: Send failure notification
-        if: failure()
+        if: inputs.publish && failure()
         shell: bash
         run: |
           exec 3>&1 >"$RUNNER_TEMP/client-build.log" 2>&1

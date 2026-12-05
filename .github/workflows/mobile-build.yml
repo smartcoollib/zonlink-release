@@ -23,6 +23,10 @@ on:
         type: choice
         default: test
         options: [test, prod]
+      publish:
+        description: 上传产物并登记版本（关闭时仅构建和验证签名）
+        type: boolean
+        default: true
       build_name:
         description: 版本号，留空使用 pubspec.yaml
         type: string
@@ -89,6 +93,7 @@ jobs:
     uses: ./.github/workflows/android-build.yml
     with:
       source_sha: ${{ inputs.source_sha }}
+      publish: ${{ inputs.publish }}
       environment: ${{ needs.prepare.outputs.environment }}
       build_name: ${{ inputs.build_name || '' }}
       build_number: ${{ inputs.build_number || '' }}
@@ -102,6 +107,7 @@ jobs:
     uses: ./.github/workflows/ios-build.yml
     with:
       source_sha: ${{ inputs.source_sha }}
+      publish: ${{ inputs.publish }}
       environment: ${{ needs.prepare.outputs.ios_environment }}
       build_name: ${{ inputs.build_name || '' }}
       build_number: ${{ inputs.build_number || '' }}
@@ -112,6 +118,7 @@ jobs:
     uses: ./.github/workflows/macos-build.yml
     with:
       source_sha: ${{ inputs.source_sha }}
+      publish: ${{ inputs.publish }}
       environment: ${{ needs.prepare.outputs.environment }}
       build_name: ${{ inputs.build_name || '' }}
       build_number: ${{ inputs.build_number || '' }}
@@ -122,6 +129,7 @@ jobs:
     uses: ./.github/workflows/windows-build.yml
     with:
       source_sha: ${{ inputs.source_sha }}
+      publish: ${{ inputs.publish }}
       environment: ${{ needs.prepare.outputs.environment }}
       build_name: ${{ inputs.build_name || '' }}
       build_number: ${{ inputs.build_number || '' }}
