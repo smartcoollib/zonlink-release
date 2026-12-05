@@ -2,6 +2,9 @@ name: Windows Build
 on:
   workflow_call:
     inputs:
+      cancel_running:
+        type: boolean
+        default: false
       publish:
         type: boolean
         default: true
@@ -24,7 +27,7 @@ permissions:
 concurrency:
   group: windows-build-${{ inputs.environment }}
   # test 上新推送取消旧构建；main 出的是 prod 包，不取消。
-  cancel-in-progress: ${{ github.ref_name == 'test' && github.event_name == 'push' }}
+  cancel-in-progress: ${{ inputs.cancel_running }}
 
 jobs:
   build:

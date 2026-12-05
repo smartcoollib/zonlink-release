@@ -134,6 +134,7 @@ jobs:
     with:
       source_sha: ${{ inputs.source_sha }}
       publish: ${{ inputs.publish }}
+      cancel_running: ${{ inputs.platform == 'auto' && inputs.source_branch == 'test' }}
       environment: ${{ needs.prepare.outputs.environment }}
       build_name: ${{ inputs.build_name || '' }}
       build_number: ${{ inputs.build_number || '' }}
