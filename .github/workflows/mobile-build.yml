@@ -88,8 +88,13 @@ jobs:
         run: bash .github/scripts/select-client-build.sh
 
   android:
+    name: Android (${{ matrix.format }})
     needs: prepare
     if: needs.prepare.outputs.android == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        format: ${{ fromJSON(inputs.android_format == 'all' && '["apk","aab"]' || format('["{0}"]', inputs.android_format || 'apk')) }}
     uses: ./.github/workflows/android-build.yml
     secrets: inherit
     with:
@@ -98,7 +103,7 @@ jobs:
       environment: ${{ needs.prepare.outputs.environment }}
       build_name: ${{ inputs.build_name || '' }}
       build_number: ${{ inputs.build_number || '' }}
-      format: ${{ inputs.android_format || 'apk' }}
+      format: ${{ matrix.format }}
       channel: ${{ inputs.android_channel || 'sideload' }}
       split_per_abi: ${{ inputs.split_per_abi || false }}
 

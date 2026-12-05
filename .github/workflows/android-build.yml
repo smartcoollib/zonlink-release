@@ -18,6 +18,7 @@ on:
         type: string
         default: ''
       format:
+        description: apk or aab
         type: string
         default: apk
       channel:
@@ -30,7 +31,8 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: client-build-android-${{ inputs.environment }}
+  # 同一环境的 APK 发布保持串行，AAB 可以和 APK 同时构建。
+  group: client-build-android-${{ inputs.environment }}-${{ inputs.format }}
   cancel-in-progress: false
 
 jobs:
@@ -88,7 +90,7 @@ jobs:
         run: |
           exec 3>&1 >"$RUNNER_TEMP/client-build.log" 2>&1
           bash "$CI_SCRIPTS/wecom_notify.sh" <<EOF
-          ## 🔨 Android 开始编译
+          ## 🔨 Android ${BUILD_FORMAT^^} 开始编译
           **环境**: ${ENV_LABEL}
           **分支**: ${GITHUB_REF_NAME}
           **触发**: ${GITHUB_ACTOR}
@@ -128,7 +130,7 @@ jobs:
           exec 3>&1 >"$RUNNER_TEMP/client-build.log" 2>&1
           java -version
           flutter --version
-          case "$BUILD_FORMAT" in apk|aab|all) ;; *) exit 1 ;; esac
+          case "$BUILD_FORMAT" in apk|aab) ;; *) exit 1 ;; esac
           case "$APK_CHANNEL" in sideload|store) ;; *) exit 1 ;; esac
           [ -n "${ANDROID_HOME:-}" ] || { echo '未设置 ANDROID_HOME'; exit 1; }
 
@@ -161,7 +163,7 @@ jobs:
           exec >"$RUNNER_TEMP/client-build.log" 2>&1
           flutter pub get
 
-      - name: Build and verify Android packages
+      - name: Build and verify ${{ inputs.format }}
         working-directory: apps/mobile
         env:
           CARGO_BUILD_JOBS: '2'
@@ -173,11 +175,11 @@ jobs:
           use_precompiled_binaries: true
           verbose_logging: false
           EOF
-          args=(--release "--build-name=$BUILD_NAME" "--build-number=$BUILD_NUMBER" "--dart-define=APP_ENV=$APP_ENV")
+          args=(--release --no-pub "--build-name=$BUILD_NAME" "--build-number=$BUILD_NUMBER" "--dart-define=APP_ENV=$APP_ENV")
           base="zonelink-${ENV_LABEL}-v${BUILD_NAME}-${BUILD_NUMBER}-r${GITHUB_RUN_NUMBER}-a${GITHUB_RUN_ATTEMPT}-android"
-          apksigner=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -1)
-          [ -n "$apksigner" ] || { echo '未找到 apksigner'; exit 1; }
-          if [ "$BUILD_FORMAT" != aab ]; then
+          if [ "$BUILD_FORMAT" = apk ]; then
+            apksigner=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -1)
+            [ -n "$apksigner" ] || { echo '未找到 apksigner'; exit 1; }
             apk_args=("${args[@]}" --dart-define=PAYMENT_CHANNEL=official "--dart-define=APP_CHANNEL=$APK_CHANNEL")
             if [ "$SPLIT_PER_ABI" = true ]; then apk_args+=(--split-per-abi); fi
             flutter build apk "${apk_args[@]}"
@@ -199,8 +201,7 @@ jobs:
               fi
               cp "$apk" "$DIST_DIR/${base}-${APK_CHANNEL}${suffix}.apk"
             done
-          fi
-          if [ "$BUILD_FORMAT" != apk ]; then
+          else
             # Google Play 包必须使用内购，并且不能声明侧载安装权限。
             flutter build appbundle "${args[@]}" --dart-define=PAYMENT_CHANNEL=google --dart-define=APP_CHANNEL=store
             aab=build/app/outputs/bundle/release/app-release.aab
@@ -265,8 +266,8 @@ jobs:
           exec 3>&1 >"$RUNNER_TEMP/client-build.log" 2>&1
           [ -f "$CI_SCRIPTS/wecom_notify.sh" ] || exit 0
           {
-            printf '## Android 编译 %s\n**环境**: %s\n**版本**: %s+%s\n' \
-              "$RESULT" "$TARGET_ENVIRONMENT" "${BUILD_NAME:-?}" "${BUILD_NUMBER:-?}"
+            printf '## Android %s 编译 %s\n**环境**: %s\n**版本**: %s+%s\n' \
+              "${BUILD_FORMAT^^}" "$RESULT" "$TARGET_ENVIRONMENT" "${BUILD_NAME:-?}" "${BUILD_NUMBER:-?}"
             download_links="$RUNNER_TEMP/android-download-links.md"
             if [ -s "$download_links" ]; then
               printf '\n'
