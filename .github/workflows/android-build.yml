@@ -69,7 +69,10 @@ jobs:
           ref: ${{ inputs.source_sha }}
           ssh-key: ${{ secrets.RUSLINK_SOURCE_KEY }}
           persist-credentials: false
-          sparse-checkout: apps/mobile/
+          sparse-checkout: |
+            /apps/mobile/
+            !/apps/mobile/android/key.properties
+            !/apps/mobile/android/upload-keystore.jks
           sparse-checkout-cone-mode: false
       - name: Checkout release tooling
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
