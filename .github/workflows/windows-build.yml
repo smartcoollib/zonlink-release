@@ -1,0 +1,346 @@
+name: Windows Build
+on:
+  workflow_call:
+    inputs:
+      source_sha:
+        required: true
+        type: string
+      environment:
+        required: true
+        type: string
+      build_name:
+        type: string
+        default: ''
+      build_number:
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-build-${{ inputs.environment }}
+  # test 上新推送取消旧构建；main 出的是 prod 包，不取消。
+  cancel-in-progress: ${{ github.ref_name == 'test' && github.event_name == 'push' }}
+
+jobs:
+  build:
+    environment: client-release
+    runs-on: windows-latest
+    name: Build Windows
+    # 正常 7~15 分钟（Flutter 缓存命中）；卡住时尽早结束，少计费。
+    timeout-minutes: 25
+    env:
+      WECOM_WEBHOOK_URL: ${{ secrets.WECOM_WEBHOOK_URL }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      CI_SCRIPTS: apps/mobile/scripts/ci
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          repository: smartcoollib/RusLink
+          ref: ${{ inputs.source_sha }}
+          ssh-key: ${{ secrets.RUSLINK_SOURCE_KEY }}
+          persist-credentials: false
+          sparse-checkout: apps/mobile/
+          sparse-checkout-cone-mode: false
+      - name: Checkout release tooling
+        uses: actions/checkout@v4
+        with:
+          path: .release
+          persist-credentials: false
+
+      - name: Prepare environment and version
+        uses: ./.release/.github/actions/mobile-setup
+        with:
+          platform: windows
+          prod_api_base_url: ${{ secrets.PROD_API_BASE_URL }}
+          environment: ${{ inputs.environment }}
+          build_name: ${{ inputs.build_name }}
+          build_number: ${{ inputs.build_number }}
+
+      - name: Send start notification
+        shell: bash
+        run: |
+          exec 3>&1 >"$RUNNER_TEMP/client-build.log" 2>&1
+          bash "$CI_SCRIPTS/wecom_notify.sh" <<EOF
+          ## 🔨 Windows 开始编译
+
+          **环境**: ${ENV_LABEL}
+          **分支**: ${GITHUB_REF_NAME}
+          **触发**: ${GITHUB_ACTOR}
+
+          请稍候。
+          EOF
+
+      - name: Set up Windows signing and packaging tools
+        id: signing_tools
+        shell: pwsh
+        env:
+          CERTUM_CONFIGURED: ${{ secrets.CERTUM_EMAIL != '' && secrets.CERTUM_OTP != '' }}
+        run: |
+          & {
+            if ($env:CERTUM_CONFIGURED -ne 'true') {
+              throw '请先配置 GitHub Actions secrets CERTUM_EMAIL 和 CERTUM_OTP。'
+            }
+
+            $archive = Join-Path $env:RUNNER_TEMP 'ssign-windows-x86_64.zip'
+            $ssignDir = Join-Path $env:RUNNER_TEMP 'ssign-tools'
+            $ssignUrl = 'https://github.com/Le-Syl21/ssign/releases/download/v0.1.11/ssign-windows-x86_64.zip'
+            $ssignHash = '3dacba75082d2949bae332f6dfac342843a85838db75deba9721b40b43fe73f0'
+            Invoke-WebRequest -Uri $ssignUrl -OutFile $archive -TimeoutSec 60
+            if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $ssignHash) {
+              throw 'ssign 发布包 SHA-256 校验失败。'
+            }
+            Expand-Archive -LiteralPath $archive -DestinationPath $ssignDir
+            $ssign = Get-ChildItem -LiteralPath $ssignDir -Recurse -File -Filter 'ssign.exe' | Select-Object -First 1
+            if (-not $ssign) { throw 'ssign 发布包中没有 ssign.exe。' }
+
+            $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" |
+              Sort-Object FullName -Descending | Select-Object -First 1
+            if (-not $signtool) { throw '未找到 Windows SDK 的 signtool.exe。' }
+
+            $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+            if (-not (Test-Path -LiteralPath $iscc -PathType Leaf)) {
+              $innoInstaller = Join-Path $env:RUNNER_TEMP 'innosetup-6.7.3.exe'
+              $innoUrl = 'https://github.com/jrsoftware/issrc/releases/download/is-6_7_3/innosetup-6.7.3.exe'
+              $innoHash = '9c73c3bae7ed48d44112a0f48e66742c00090bdb5bef71d9d3c056c66e97b732'
+              Invoke-WebRequest -Uri $innoUrl -OutFile $innoInstaller -TimeoutSec 60
+              if ((Get-FileHash -LiteralPath $innoInstaller -Algorithm SHA256).Hash -ne $innoHash) {
+                throw 'Inno Setup 发布包 SHA-256 校验失败。'
+              }
+              $install = Start-Process -FilePath $innoInstaller -Wait -PassThru -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/ALLUSERS'
+              if ($install.ExitCode -ne 0) { throw '安装 Inno Setup 失败。' }
+            }
+            if (-not (Test-Path -LiteralPath $iscc -PathType Leaf)) { throw '未找到 Inno Setup 6 的 ISCC.exe。' }
+
+            "ssign=$($ssign.FullName)" >> $env:GITHUB_OUTPUT
+            "signtool=$($signtool.FullName)" >> $env:GITHUB_OUTPUT
+            "iscc=$iscc" >> $env:GITHUB_OUTPUT
+          } *> (Join-Path $env:RUNNER_TEMP "client-build.log")
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2，支持独立配置 pub-cache
+        with:
+          # 锁定与本地开发一致的版本。3.47 起 Windows 引擎默认启用 Impeller，
+          # 聊天图片窗口（desktop_multi_window 子引擎）与主引擎共用 ANGLE display，
+          # 在部分显卡上子窗口白屏后崩溃在 ANGLE FramebufferD3D 里；3.38.7 默认 Skia。
+          # 升级 Flutter 前必须先在 Windows 真机验证图片窗口。
+          flutter-version: 3.38.7
+          channel: stable
+          # Windows Flutter SDK 缓存约 1.7 GB，冷启动时保存它比下载 SDK 耗时更长。
+          cache: false
+          pub-cache: false
+
+      - name: Install dependencies
+        run: |
+          & {
+            cd apps/mobile
+            flutter pub get
+            if ($LASTEXITCODE -ne 0) { throw "依赖安装失败" }
+          } *> (Join-Path $env:RUNNER_TEMP "client-build.log")
+      # Windows 另存为走系统文件对话框，不使用移动端的 Gal 相册插件。
+      - name: Exclude unused Gal plugin
+        shell: bash
+        run: |
+          exec >"$RUNNER_TEMP/client-build.log" 2>&1
+          python "$CI_SCRIPTS/exclude_windows_gal.py" apps/mobile
+
+      # APP_CHANNEL=sideload：安装器分发，开启应用内更新（MSIX 安装的包由
+      # 安装路径识别为商店包，见 UpdateTarget）。
+      - name: Build Windows release
+        shell: pwsh
+        run: |
+          & {
+            cd apps/mobile
+            $env:CMAKE_BUILD_PARALLEL_LEVEL = [string][Environment]::ProcessorCount
+            # 依赖已安装，跳过 pub 可保留上一阶段修改的 Windows 插件注册文件。
+            flutter build windows --release --no-pub --build-name=$env:BUILD_NAME --build-number=$env:BUILD_NUMBER --dart-define=APP_ENV=$env:APP_ENV --dart-define=APP_CHANNEL=sideload
+            if ($LASTEXITCODE -ne 0) { throw "Flutter 构建失败" }
+            $config = Get-Content build/windows/x64/runner/Release/data/flutter_assets/assets/env/.env
+            if ($config -notcontains "APP_ENV=$env:APP_ENV") { throw "Windows 包环境错配" }
+          } *> (Join-Path $env:RUNNER_TEMP "client-build.log")
+
+      - name: Get version info
+        id: version
+        shell: bash
+        run: |
+          exec 3>&1 >"$RUNNER_TEMP/client-build.log" 2>&1
+          VERSION="${BUILD_NAME}+${BUILD_NUMBER}"
+          VERSION_NAME="$BUILD_NAME"
+          # 文件名带 run_number，避免同版本多次构建覆盖同一个 key（CDN 会缓存旧文件）
+          BASE_NAME="zonelink-${ENV_LABEL}-v${VERSION_NAME}-${BUILD_NUMBER}-r${GITHUB_RUN_NUMBER}-a${GITHUB_RUN_ATTEMPT}-windows"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "version_name=$VERSION_NAME" >> "$GITHUB_OUTPUT"
+          echo "build_number=$BUILD_NUMBER" >> "$GITHUB_OUTPUT"
+          echo "zip_name=${BASE_NAME}.zip" >> "$GITHUB_OUTPUT"
+          echo "setup_base=${BASE_NAME}-setup" >> "$GITHUB_OUTPUT"
+          echo "setup_name=${BASE_NAME}-setup.exe" >> "$GITHUB_OUTPUT"
+
+      - name: Sign Windows binaries and build signed installer
+        shell: pwsh
+        env:
+          CERTUM_EMAIL: ${{ secrets.CERTUM_EMAIL }}
+          CERTUM_OTP: ${{ secrets.CERTUM_OTP }}
+          SSIGN_EXE: ${{ steps.signing_tools.outputs.ssign }}
+          SIGNTOOL_EXE: ${{ steps.signing_tools.outputs.signtool }}
+          ISCC_EXE: ${{ steps.signing_tools.outputs.iscc }}
+          VERSION_NAME: ${{ steps.version.outputs.version_name }}
+          BUILD_NUMBER: ${{ steps.version.outputs.build_number }}
+          SETUP_BASE: ${{ steps.version.outputs.setup_base }}
+          SETUP_NAME: ${{ steps.version.outputs.setup_name }}
+        run: |
+          & {
+            $releaseDir = 'apps/mobile/build/windows/x64/runner/Release'
+            $files = @(Get-ChildItem -LiteralPath $releaseDir -Recurse -File -Include '*.exe', '*.dll')
+            if (-not (Test-Path -LiteralPath (Join-Path $releaseDir 'zonelink.exe') -PathType Leaf)) {
+              throw 'Windows 构建产物缺少 zonelink.exe。'
+            }
+
+            $dist = $env:DIST_DIR
+            # ssign 登录后读取云证书，应用和 Inno Setup 签名进程复用同一个短期会话。
+            $env:XDG_RUNTIME_DIR = Join-Path $env:RUNNER_TEMP "certum-${env:GITHUB_RUN_ID}-${env:GITHUB_RUN_ATTEMPT}"
+            New-Item -ItemType Directory -Path $dist, $env:XDG_RUNTIME_DIR -Force | Out-Null
+            try {
+              $unsignedPaths = @(foreach ($file in $files) {
+                $signature = Get-AuthenticodeSignature -LiteralPath $file.FullName
+                # 保留已有的内嵌签名，仍用 SignTool 验证。仅由系统目录签名的文件需要内嵌签名。
+                if ($signature.SignatureType -ne 'Authenticode') { $file.FullName }
+              })
+              if ($unsignedPaths.Count -gt 0) {
+                & $env:SSIGN_EXE @unsignedPaths
+                if ($LASTEXITCODE -ne 0) { throw 'Certum 应用文件签名失败。' }
+                & $env:SIGNTOOL_EXE verify /pa /all /tw @unsignedPaths
+                if ($LASTEXITCODE -ne 0) { throw '新签名的应用文件验签或时间戳校验失败。' }
+              }
+              $existingPaths = @($files.FullName | Where-Object { $_ -notin $unsignedPaths })
+              if ($existingPaths.Count -gt 0) {
+                & $env:SIGNTOOL_EXE verify /pa /all @existingPaths
+                if ($LASTEXITCODE -ne 0) { throw '应用文件的现有签名验证失败。' }
+              }
+
+              # Inno Setup 将 $q 替换为引号，将 $f 替换为带引号的待签名文件路径。
+              $pwsh = (Get-Process -Id $PID).Path
+              $installerSigner = (Resolve-Path "$env:CI_SCRIPTS/sign_windows_installer_file.ps1").Path
+              $isccArgs = @(
+                "/DAppVersion=$env:VERSION_NAME",
+                "/DAppBuild=$env:BUILD_NUMBER",
+                "/DOutputName=$env:SETUP_BASE",
+                "/DOutputDir=$dist",
+                ('/Sci=$q{0}$q -NoProfile -NonInteractive -File $q{1}$q -FilePath $f' -f $pwsh, $installerSigner),
+                '/DSignTool=ci'
+              )
+              & $env:ISCC_EXE @isccArgs apps/mobile/windows/installer/zonelink.iss
+              if ($LASTEXITCODE -ne 0) { throw 'Inno Setup 打包或签名失败。' }
+
+              $setupPath = Join-Path $dist $env:SETUP_NAME
+              & $env:SIGNTOOL_EXE verify /pa /all /tw $setupPath
+              if ($LASTEXITCODE -ne 0) { throw '最终安装器验签或时间戳校验失败。' }
+            } finally {
+              Remove-Item -LiteralPath $env:XDG_RUNTIME_DIR -Recurse -Force
+            }
+          } *> (Join-Path $env:RUNNER_TEMP "client-build.log")
+      # 绿色版 zip：Release 目录（zonelink.exe + DLL + data\）解压即用。
+      - name: Create portable zip
+        shell: bash
+        run: |
+          exec 3>&1 >"$RUNNER_TEMP/client-build.log" 2>&1
+          mkdir -p "$DIST_DIR"
+          cd apps/mobile/build/windows/x64/runner/Release
+          7z a -tzip -mx=7 "$DIST_DIR/${{ steps.version.outputs.zip_name }}" ./* > /dev/null
+
+      # 产物只上传七牛（不再用 Actions Artifacts，免费额度满了会让整个构建失败）。
+      # 七牛上传见 scripts/ci/qiniu_upload.sh。需在仓库 Settings → Secrets and
+      # variables → Actions 配置 secrets: QINIU_ACCESS_KEY / QINIU_SECRET_KEY /
+      # QINIU_BUCKET；variables（可选）: QINIU_ZONE / QINIU_SAVE_DIR / CDN_BASE_URL。
+      # 未配置凭证或上传失败时构建失败。
+      - name: Upload to Qiniu
+        id: qiniu
+        shell: bash
+        # 两个文件各自最多 3 域名 × 2 次 × 5 分钟，正常 1 分钟内完成。
+        timeout-minutes: 10
+        env:
+          QINIU_ACCESS_KEY: ${{ secrets.QINIU_ACCESS_KEY }}
+          QINIU_SECRET_KEY: ${{ secrets.QINIU_SECRET_KEY }}
+          QINIU_BUCKET: ${{ secrets.QINIU_BUCKET }}
+          QINIU_ZONE: ${{ vars.QINIU_ZONE }}
+          QINIU_SAVE_DIR: ${{ vars.QINIU_SAVE_DIR }}
+          # Windows runner 到 up 域名容易触发低速超时，先尝试同区域的 upload 域名。
+          QINIU_PREFER_BACKUP: 'true'
+          CDN_BASE_URL: ${{ secrets.CDN_BASE_URL }}
+        run: |
+          exec 3>&1 >"$RUNNER_TEMP/client-build.log" 2>&1
+          zip_url=$(bash "$CI_SCRIPTS/qiniu_upload.sh" "$DIST_DIR/${{ steps.version.outputs.zip_name }}")
+          setup_url=$(bash "$CI_SCRIPTS/qiniu_upload.sh" "$DIST_DIR/${{ steps.version.outputs.setup_name }}")
+          printf '::add-mask::%s\n' "${zip_url}" >&3
+          echo "zip_url=${zip_url}" >> "$GITHUB_OUTPUT"
+          printf '::add-mask::%s\n' "${setup_url}" >&3
+          echo "setup_url=${setup_url}" >> "$GITHUB_OUTPUT"
+          echo 'Windows 安装器和 ZIP 已上传七牛' >> "$GITHUB_STEP_SUMMARY"
+
+      # 在对应环境「版本发布」登记 sideload 版本（安装器应用内更新），失败不影响构建：
+      # test 直接启用；prod 登记为 inactive，由管理员在 OMS 确认后启用（可同时设置
+      # 强制更新）。Microsoft Store 的 EXE 产品由商店引导用户安装同一个安装器，
+      # 之后的更新都走应用内更新，不再单独登记 store 渠道。
+      # windows-latest 只有 python（无 python3）。
+      - name: Register app release
+        continue-on-error: true
+        shell: bash
+        env:
+          TEST_RELEASE_PUBLISH_TOKEN: ${{ secrets.TEST_RELEASE_PUBLISH_TOKEN }}
+          PROD_RELEASE_PUBLISH_TOKEN: ${{ secrets.PROD_RELEASE_PUBLISH_TOKEN }}
+          SETUP_URL: ${{ steps.qiniu.outputs.setup_url }}
+        run: |
+          exec 3>&1 >"$RUNNER_TEMP/client-build.log" 2>&1
+          status=$([ "$ENV_LABEL" = prod ] && echo inactive || echo active)
+          python "$CI_SCRIPTS/register_app_release.py" --env "$ENV_LABEL" \
+            --platform windows --channel sideload --status "$status" \
+            --version "$BUILD_NAME" --build "$BUILD_NUMBER" \
+            --file "$DIST_DIR/${{ steps.version.outputs.setup_name }}" \
+            --download-url "$SETUP_URL"
+
+      - name: Send success notification
+        if: success()
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          ZIP_URL: ${{ steps.qiniu.outputs.zip_url }}
+          SETUP_URL: ${{ steps.qiniu.outputs.setup_url }}
+        run: |
+          exec 3>&1 >"$RUNNER_TEMP/client-build.log" 2>&1
+          links=$(printf '**已签名安装包**（支持应用内更新）:\n[%s](%s)\n\n**绿色版（解压即用）**:\n[%s](%s)' \
+            "$SETUP_URL" "$SETUP_URL" "$ZIP_URL" "$ZIP_URL")
+          bash "$CI_SCRIPTS/wecom_notify.sh" <<EOF
+          ## ✅ Windows 编译成功
+
+          **环境**: ${ENV_LABEL}
+          **版本**: ${VERSION}
+          **分支**: ${GITHUB_REF_NAME}
+
+          ${links}
+          EOF
+
+      - name: Send failure notification
+        if: failure()
+        shell: bash
+        run: |
+          exec 3>&1 >"$RUNNER_TEMP/client-build.log" 2>&1
+          [ -f "$CI_SCRIPTS/wecom_notify.sh" ] || exit 0
+          bash "$CI_SCRIPTS/wecom_notify.sh" <<EOF
+          ## ❌ Windows 编译失败
+
+          **环境**: ${ENV_LABEL}
+          **分支**: ${GITHUB_REF_NAME}
+          **触发**: ${GITHUB_ACTOR}
+
+          请检查 [GitHub Actions 日志](${RUN_URL})。
+          EOF
+
+      - name: Clean build artifacts
+        if: always()
+        shell: pwsh
+        run: |
+          & {
+            if ($env:DIST_DIR) { Remove-Item $env:DIST_DIR -Recurse -Force -ErrorAction SilentlyContinue }
+          } *> (Join-Path $env:RUNNER_TEMP "client-build.log")

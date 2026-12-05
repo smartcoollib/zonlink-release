@@ -1,0 +1,82 @@
+name: Prepare mobile build
+description: 统一四端环境、版本号和产物目录；不修改 pubspec.yaml
+inputs:
+  platform:
+    required: true
+    description: android / ios / macos / windows
+  environment:
+    required: true
+    description: test / prod
+  build_name:
+    default: ''
+    description: 留空使用 pubspec.yaml 的版本号
+  build_number:
+    default: ''
+    description: 留空使用 pubspec.yaml 的构建号，iOS 上传前另行递增
+  prod_api_base_url:
+    description: Expected production API URL
+    required: false
+    default: ''
+  flutter_version:
+    default: '3.44.6'
+    description: 由调用 workflow 传入 Flutter 版本
+runs:
+  using: composite
+  steps:
+    - name: Set up Flutter on hosted runner
+      if: inputs.platform != 'windows'
+      uses: subosito/flutter-action@v2
+      with:
+        flutter-version: ${{ inputs.flutter_version }}
+        channel: stable
+        cache: false
+        pub-cache: false
+    - name: Prepare environment and version
+      shell: bash
+      env:
+        TARGET_PLATFORM: ${{ inputs.platform }}
+        TARGET_ENVIRONMENT: ${{ inputs.environment }}
+        PROD_API_BASE_URL: ${{ inputs.prod_api_base_url }}
+        REQUESTED_BUILD_NAME: ${{ inputs.build_name }}
+        REQUESTED_BUILD_NUMBER: ${{ inputs.build_number }}
+      run: |
+        if command -v python3 >/dev/null 2>&1; then py=python3; else py=python; fi
+        "$py" - <<'PY'
+        import json
+        import os
+        import re
+        from pathlib import Path
+
+        platform = os.environ['TARGET_PLATFORM']
+        environment = os.environ['TARGET_ENVIRONMENT']
+        if platform not in ('android', 'ios', 'macos', 'windows') or environment not in ('test', 'prod'):
+            raise SystemExit('无效的平台或环境')
+        app_env = 'prod' if environment == 'prod' else 'staging'
+        mobile = Path('apps/mobile')
+        match = re.search(r'^version:\s*(\d+\.\d+\.\d+)\+(\d+)\s*$', (mobile / 'pubspec.yaml').read_text(encoding='utf-8'), re.M)
+        if not match:
+            raise SystemExit('pubspec.yaml 的版本格式必须是 1.2.3+45')
+        name = os.environ['REQUESTED_BUILD_NAME'] or match[1]
+        number = os.environ['REQUESTED_BUILD_NUMBER'] or match[2]
+        if not re.fullmatch(r'\d+\.\d+\.\d+', name) or not re.fullmatch(r'[1-9]\d*', number):
+            raise SystemExit('版本号必须是 x.y.z，构建号必须是正整数')
+
+        config = json.loads((mobile / f'assets/config/{app_env}.json').read_text(encoding='utf-8'))
+        if not config['apiBaseUrl'].startswith('https://'):
+            raise SystemExit('CI 包必须使用 HTTPS 后端')
+        if environment == 'prod' and config['apiBaseUrl'] != os.environ['PROD_API_BASE_URL']:
+            raise SystemExit('生产包 API 地址不匹配')
+        content = (mobile / 'assets/env/.env.example').read_text(encoding='utf-8')
+        content = re.sub(r'^APP_ENV=.*$', f'APP_ENV={app_env}', content, flags=re.M)
+        content = re.sub(r'^API_BASE_URL=.*$', 'API_BASE_URL=', content, flags=re.M)
+        (mobile / 'assets/env/.env').write_text(content, encoding='utf-8')
+
+        dist = Path(os.environ['RUNNER_TEMP']) / f"zonelink-{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}-{platform}"
+        dist.mkdir(parents=True, exist_ok=True)
+        values = {'APP_ENV': app_env, 'ENV_LABEL': environment, 'BUILD_NAME': name,
+                  'BUILD_NUMBER': number, 'DIST_DIR': dist.as_posix()}
+        with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as output:
+            for key, value in values.items():
+                output.write(f'{key}={value}\n')
+        print(f'{platform}: {environment} configuration validated')
+        PY

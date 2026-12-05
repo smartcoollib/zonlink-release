@@ -1,0 +1,234 @@
+name: macOS Build
+on:
+  workflow_call:
+    inputs:
+      source_sha:
+        required: true
+        type: string
+      environment:
+        required: true
+        type: string
+      build_name:
+        type: string
+        default: ''
+      build_number:
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-build-${{ inputs.environment }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    environment: client-release
+    runs-on: macos-15
+    name: Build macOS DMG
+    timeout-minutes: 40
+    env:
+      LANG: en_US.UTF-8
+      LC_ALL: en_US.UTF-8
+      WECOM_WEBHOOK_URL: ${{ secrets.WECOM_WEBHOOK_URL }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      CI_SCRIPTS: apps/mobile/scripts/ci
+
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          repository: smartcoollib/RusLink
+          ref: ${{ inputs.source_sha }}
+          ssh-key: ${{ secrets.RUSLINK_SOURCE_KEY }}
+          persist-credentials: false
+          sparse-checkout: apps/mobile/
+          sparse-checkout-cone-mode: false
+      - name: Checkout release tooling
+        uses: actions/checkout@v4
+        with:
+          path: .release
+          persist-credentials: false
+
+      - name: Prepare environment and version
+        uses: ./.release/.github/actions/mobile-setup
+        with:
+          platform: macos
+          prod_api_base_url: ${{ secrets.PROD_API_BASE_URL }}
+          environment: ${{ inputs.environment }}
+          build_name: ${{ inputs.build_name }}
+          build_number: ${{ inputs.build_number }}
+          flutter_version: ${{ vars.FLUTTER_VERSION || '3.44.6' }}
+
+      - name: Send start notification
+        run: |
+          exec 3>&1 >"$RUNNER_TEMP/client-build.log" 2>&1
+          bash "$CI_SCRIPTS/wecom_notify.sh" <<EOF
+          ## 🔨 macOS 开始编译
+
+          **环境**: ${ENV_LABEL}
+          **分支**: ${GITHUB_REF_NAME}
+          **触发**: ${GITHUB_ACTOR}
+
+          请稍候。
+          EOF
+
+      - name: Select Xcode
+        run: |
+          exec 3>&1 >"$RUNNER_TEMP/client-build.log" 2>&1
+          sudo xcode-select -s /Applications/Xcode_26.2.app/Contents/Developer
+          xcodebuild -version
+
+      - name: Install dependencies
+        run: |
+          exec 3>&1 >"$RUNNER_TEMP/client-build.log" 2>&1
+          cd apps/mobile
+          flutter pub get
+
+      - name: Build macOS app
+        working-directory: apps/mobile
+        run: |
+          exec 3>&1 >"$RUNNER_TEMP/client-build.log" 2>&1
+          flutter build macos --release \
+            "--build-name=$BUILD_NAME" "--build-number=$BUILD_NUMBER" \
+            "--dart-define=APP_ENV=$APP_ENV" --dart-define=APP_CHANNEL=sideload
+
+      - name: Sign app and create DMG
+        id: build
+        run: |
+          exec 3>&1 >"$RUNNER_TEMP/client-build.log" 2>&1
+          app=apps/mobile/build/macos/Build/Products/Release/zonelink.app
+          [ -d "$app" ] || { echo '未找到 macOS .app'; exit 1; }
+          # 延续现有 DMG 的 ad-hoc 签名，关闭沙盒以支持应用内更新。
+          codesign --force --deep \
+            --entitlements apps/mobile/macos/Runner/DirectDistribution.entitlements \
+            --sign - "$app"
+          codesign --verify --deep --strict "$app"
+          actual=$(sed -n 's/^APP_ENV=//p' "$app/Contents/Frameworks/App.framework/Resources/flutter_assets/assets/env/.env" | tr -d '\r ')
+          [ "$actual" = "$APP_ENV" ] || { echo '::error::macOS 包环境错配'; exit 1; }
+          name="zonelink-${ENV_LABEL}-v${BUILD_NAME}-${BUILD_NUMBER}-r${GITHUB_RUN_NUMBER}-a${GITHUB_RUN_ATTEMPT}-macos.dmg"
+          stage="$DIST_DIR/stage"
+          mkdir -p "$stage"
+          cp -R "$app" "$stage/"
+          ln -s /Applications "$stage/Applications"
+          hdiutil create -volname ZoneLink -srcfolder "$stage" -ov -format UDZO "$DIST_DIR/$name"
+          rm -rf "$stage"
+          echo "version=${BUILD_NAME}+${BUILD_NUMBER}" >> "$GITHUB_OUTPUT"
+          echo "dmg_name=$name" >> "$GITHUB_OUTPUT"
+
+      # 产物只上传七牛（不再用 Actions Artifacts，免费额度满了会让整个构建失败）。
+      - name: Upload to Qiniu
+        id: qiniu
+        env:
+          QINIU_ACCESS_KEY: ${{ secrets.QINIU_ACCESS_KEY }}
+          QINIU_SECRET_KEY: ${{ secrets.QINIU_SECRET_KEY }}
+          QINIU_BUCKET: ${{ secrets.QINIU_BUCKET }}
+          DMG_NAME: ${{ steps.build.outputs.dmg_name }}
+          QINIU_SAVE_DIR: ${{ vars.QINIU_SAVE_DIR }}
+          CDN_BASE_URL: ${{ secrets.CDN_BASE_URL }}
+          QINIU_CDN_BASE: ${{ secrets.QINIU_CDN_BASE }}
+        run: |
+          exec 3>&1 >"$RUNNER_TEMP/client-build.log" 2>&1
+          : "${QINIU_ACCESS_KEY:?}" "${QINIU_SECRET_KEY:?}" "${QINIU_BUCKET:?}"
+          key="${QINIU_SAVE_DIR:-zonelink/}$DMG_NAME"
+
+          # DMG 较大，使用七牛官方工具分片上传，避免单次表单上传遇到网关超时。
+          temp=$(mktemp -d "$RUNNER_TEMP/qshell.XXXXXX")
+          trap 'rm -rf "$temp"' EXIT
+          curl -fsSL --retry 3 --max-time 90 \
+            https://github.com/qiniu/qshell/releases/download/v2.19.13/qshell-v2.19.13-darwin-arm64.tar.gz \
+            -o "$temp/qshell.tar.gz"
+          printf '%s  %s\n' '3a2b39e7bf49131634dae86ff29502e14a22ce60b92ef7906db36e9d23e4a460' \
+            "$temp/qshell.tar.gz" | shasum -a 256 -c -
+          tar -xzf "$temp/qshell.tar.gz" -C "$temp"
+
+          umask 077
+          python3 - <<'PYTHON' > "$temp/config.json"
+          import json
+          import os
+          print(json.dumps({
+              "access_key": os.environ["QINIU_ACCESS_KEY"],
+              "secret_key": os.environ["QINIU_SECRET_KEY"],
+              "use_https": True,
+          }))
+          PYTHON
+          "$temp/qshell" --config "$temp/config.json" rput --overwrite \
+            --mimetype application/x-apple-diskimage "$QINIU_BUCKET" "$key" "$DIST_DIR/$DMG_NAME"
+
+          url="${CDN_BASE_URL%/}/$DMG_NAME"
+          if [ -z "${CDN_BASE_URL:-}" ]; then
+            cdn_base="${QINIU_CDN_BASE:?Missing fallback CDN base URL}"
+            url="${cdn_base%/}/$key"
+          fi
+          curl -fsSIL --retry 4 --retry-all-errors --max-time 30 "$url" >/dev/null
+          printf '::add-mask::%s\n' "${url}" >&3
+          echo "dmg_url=${url}" >> "$GITHUB_OUTPUT"
+          echo 'DMG 已上传七牛' >> "$GITHUB_STEP_SUMMARY"
+
+      # 在对应环境「版本发布」登记版本，失败不影响构建：
+      # - sideload（dmg 应用内更新）：test 直接启用；prod 登记为 inactive，
+      #   由管理员在 OMS 确认后启用（可同时设置强制更新）。同 build 重新打包只刷新安装包信息。
+      # - store（Mac App Store）：inactive 草稿，上架后在 OMS 启用；同 build 已存在则不改动。
+      - name: Register app release
+        continue-on-error: true
+        env:
+          TEST_RELEASE_PUBLISH_TOKEN: ${{ secrets.TEST_RELEASE_PUBLISH_TOKEN }}
+          PROD_RELEASE_PUBLISH_TOKEN: ${{ secrets.PROD_RELEASE_PUBLISH_TOKEN }}
+          MACOS_STORE_URL: ${{ secrets.MACOS_STORE_URL }}
+          DMG_URL: ${{ steps.qiniu.outputs.dmg_url }}
+        run: |
+          exec 3>&1 >"$RUNNER_TEMP/client-build.log" 2>&1
+          status=$([ "$ENV_LABEL" = prod ] && echo inactive || echo active)
+          rc=0
+          python3 "$CI_SCRIPTS/register_app_release.py" --env "$ENV_LABEL" \
+            --platform macos --channel sideload --status "$status" \
+            --version "$BUILD_NAME" --build "$BUILD_NUMBER" \
+            --file "$DIST_DIR/${{ steps.build.outputs.dmg_name }}" \
+            --download-url "$DMG_URL" || rc=1
+          python3 "$CI_SCRIPTS/register_app_release.py" --env "$ENV_LABEL" \
+            --platform macos --status inactive --version "$BUILD_NAME" --build "$BUILD_NUMBER" || rc=1
+          exit $rc
+
+      - name: Send success notification
+        if: success()
+        env:
+          VERSION: ${{ steps.build.outputs.version }}
+          DMG_URL: ${{ steps.qiniu.outputs.dmg_url }}
+        run: |
+          exec 3>&1 >"$RUNNER_TEMP/client-build.log" 2>&1
+          links=$(printf '**DMG 安装包**（打开后拖入「应用程序」；未公证，首次需右键 → 打开；之后支持应用内更新）:\n[%s](%s)' "$DMG_URL" "$DMG_URL")
+          bash "$CI_SCRIPTS/wecom_notify.sh" <<EOF
+          ## ✅ macOS 编译成功
+
+          **环境**: ${ENV_LABEL}
+          **版本**: ${VERSION}
+          **分支**: ${GITHUB_REF_NAME}
+
+          ${links}
+          EOF
+
+      - name: Send failure notification
+        if: failure()
+        run: |
+          exec 3>&1 >"$RUNNER_TEMP/client-build.log" 2>&1
+          [ -f "$CI_SCRIPTS/wecom_notify.sh" ] || exit 0
+          bash "$CI_SCRIPTS/wecom_notify.sh" <<EOF
+          ## ❌ macOS 编译失败
+
+          **环境**: ${ENV_LABEL}
+          **分支**: ${GITHUB_REF_NAME}
+          **触发**: ${GITHUB_ACTOR}
+
+          请检查 [GitHub Actions 日志](${RUN_URL})。
+          EOF
+
+      - name: Clean build artifacts
+        if: always()
+        run: |
+          exec 3>&1 >"$RUNNER_TEMP/client-build.log" 2>&1
+          rm -rf apps/mobile/build/macos
+          if [ -n "${DIST_DIR:-}" ]; then rm -rf "$DIST_DIR"; fi

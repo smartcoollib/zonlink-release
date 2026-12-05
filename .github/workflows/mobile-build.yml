@@ -1,0 +1,127 @@
+name: Client Build
+run-name: ${{ inputs.platform == 'auto' && format('Auto {0} {1}', inputs.source_branch, inputs.source_sha) || format('Client Build · {0} · {1}', inputs.platform, inputs.environment) }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_branch:
+        description: RusLink 源分支
+        type: choice
+        required: true
+        options: [test, main]
+      source_sha:
+        description: RusLink 完整提交 SHA
+        type: string
+        required: true
+      platform:
+        description: 打包平台（verify 仅校验私库读取权限）
+        type: choice
+        default: verify
+        options: [all, macos, windows, ios, android, auto, verify]
+      environment:
+        description: 后端环境（test 对应 staging 配置）
+        type: choice
+        default: test
+        options: [test, prod]
+      build_name:
+        description: 版本号，留空使用 pubspec.yaml
+        type: string
+      build_number:
+        description: 构建号，留空使用 pubspec.yaml；iOS 自动高于 TestFlight 已有构建号
+        type: string
+      android_format:
+        description: Android 产物格式（APK 为官方支付，AAB 为 Google Play 内购）
+        type: choice
+        default: apk
+        options: [apk, aab, all]
+      android_channel:
+        description: APK 分发渠道（AAB 固定为 store）
+        type: choice
+        default: sideload
+        options: [sideload, store]
+      split_per_abi:
+        description: APK 按 ABI 拆包（拆包不更新通用 latest 地址）
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: client-build-${{ inputs.platform == 'auto' && inputs.source_branch || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    if: github.repository == 'smartcoollib/zonlink-release' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    environment: client-release
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      environment: ${{ steps.select.outputs.environment }}
+      ios_environment: ${{ steps.select.outputs.ios_environment }}
+      android: ${{ steps.select.outputs.android }}
+      ios: ${{ steps.select.outputs.ios }}
+      macos: ${{ steps.select.outputs.macos }}
+      windows: ${{ steps.select.outputs.windows }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify source and select platforms
+        id: select
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUSLINK_SOURCE_KEY: ${{ secrets.RUSLINK_SOURCE_KEY }}
+          SOURCE_BRANCH: ${{ inputs.source_branch }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          PLATFORM: ${{ inputs.platform }}
+          TARGET_ENVIRONMENT: ${{ inputs.environment }}
+        run: bash .github/scripts/select-client-build.sh
+
+  android:
+    needs: prepare
+    if: needs.prepare.outputs.android == 'true'
+    uses: ./.github/workflows/android-build.yml
+    with:
+      source_sha: ${{ inputs.source_sha }}
+      environment: ${{ needs.prepare.outputs.environment }}
+      build_name: ${{ inputs.build_name || '' }}
+      build_number: ${{ inputs.build_number || '' }}
+      format: ${{ inputs.android_format || 'apk' }}
+      channel: ${{ inputs.android_channel || 'sideload' }}
+      split_per_abi: ${{ inputs.split_per_abi || false }}
+
+  ios:
+    needs: prepare
+    if: needs.prepare.outputs.ios == 'true'
+    uses: ./.github/workflows/ios-build.yml
+    with:
+      source_sha: ${{ inputs.source_sha }}
+      environment: ${{ needs.prepare.outputs.ios_environment }}
+      build_name: ${{ inputs.build_name || '' }}
+      build_number: ${{ inputs.build_number || '' }}
+
+  macos:
+    needs: prepare
+    if: needs.prepare.outputs.macos == 'true'
+    uses: ./.github/workflows/macos-build.yml
+    with:
+      source_sha: ${{ inputs.source_sha }}
+      environment: ${{ needs.prepare.outputs.environment }}
+      build_name: ${{ inputs.build_name || '' }}
+      build_number: ${{ inputs.build_number || '' }}
+
+  windows:
+    needs: prepare
+    if: needs.prepare.outputs.windows == 'true'
+    uses: ./.github/workflows/windows-build.yml
+    with:
+      source_sha: ${{ inputs.source_sha }}
+      environment: ${{ needs.prepare.outputs.environment }}
+      build_name: ${{ inputs.build_name || '' }}
+      build_number: ${{ inputs.build_number || '' }}
