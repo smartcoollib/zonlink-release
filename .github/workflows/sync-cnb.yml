@@ -1,0 +1,106 @@
+name: Sync to CNB
+run-name: Sync to CNB · ${{ inputs.branch }} · ${{ inputs.mode }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: RusLink 分支（main 可能触发生产部署）
+        type: choice
+        required: true
+        default: test
+        options: [test, main]
+      mode:
+        description: preview 预检，sync 推送到 CNB
+        type: choice
+        required: true
+        default: preview
+        options: [preview, sync]
+
+permissions: {}
+
+concurrency:
+  group: sync-cnb-${{ inputs.branch }}
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'smartcoollib/zonlink-release' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    environment: cnb-sync
+    timeout-minutes: 10
+    steps:
+      - name: Synchronize the selected branch
+        shell: bash
+        env:
+          SYNC_BRANCH: ${{ inputs.branch }}
+          SYNC_MODE: ${{ inputs.mode }}
+          RUSLINK_SOURCE_KEY: ${{ secrets.RUSLINK_SOURCE_KEY }}
+          CNB_SYNC_TOKEN: ${{ secrets.CNB_SYNC_TOKEN }}
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          set -euo pipefail
+          case "$SYNC_BRANCH" in main|test) ;; *) echo 'Invalid source branch' >&2; exit 1 ;; esac
+          case "$SYNC_MODE" in preview|sync) ;; *) echo 'Invalid sync mode' >&2; exit 1 ;; esac
+          : "${RUSLINK_SOURCE_KEY:?Missing RusLink read-only deploy key}"
+          : "${CNB_SYNC_TOKEN:?Missing CNB access token}"
+
+          umask 077
+          scratch=$(mktemp -d "$RUNNER_TEMP/ruslink-cnb.XXXXXX")
+          trap 'rm -rf "$scratch"' EXIT
+          printf '%s\n' "$RUSLINK_SOURCE_KEY" > "$scratch/key"
+          unset RUSLINK_SOURCE_KEY
+          printf '%s\n' 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$scratch/known_hosts"
+          github_ssh="ssh -F /dev/null -i '$scratch/key' -o IdentitiesOnly=yes -o BatchMode=yes -o HostKeyAlgorithms=ssh-ed25519 -o StrictHostKeyChecking=yes -o UserKnownHostsFile='$scratch/known_hosts'"
+
+          git init --quiet --bare "$scratch/repo.git"
+          cd "$scratch/repo.git"
+          branch_ref="refs/heads/$SYNC_BRANCH"
+          if ! GIT_SSH_COMMAND="$github_ssh" git fetch --quiet --no-tags \
+            git@github.com:smartcoollib/RusLink.git "$branch_ref:refs/sync/github" > "$scratch/git.log" 2>&1; then
+            echo '::error::Unable to read the selected branch from RusLink.'
+            exit 1
+          fi
+          rm "$scratch/key"
+
+          cnb_url=https://cnb.cool/smartcoollib/ruslink.git
+          cnb_git() {
+            git -c credential.helper= \
+              -c credential.useHttpPath=true \
+              -c http.followRedirects=false \
+              -c 'credential.https://cnb.cool/smartcoollib/ruslink.git.helper=!f() { if [ "$1" = get ]; then printf "username=cnb\npassword=%s\n" "$CNB_SYNC_TOKEN"; fi; }; f' \
+              "$@"
+          }
+          if ! cnb_git fetch --quiet --no-tags "$cnb_url" "$branch_ref:refs/sync/cnb" > "$scratch/git.log" 2>&1; then
+            echo '::error::Unable to read the selected branch from CNB.'
+            exit 1
+          fi
+
+          # Calculate the merge in a bare repo without checking out private files.
+          if git merge-base --is-ancestor refs/sync/github refs/sync/cnb; then
+            echo 'CNB already contains the latest GitHub commit.'
+            exit 0
+          fi
+          if git merge-base --is-ancestor refs/sync/cnb refs/sync/github; then
+            git update-ref refs/sync/result refs/sync/github
+          else
+            if ! merge_tree=$(git merge-tree --write-tree refs/sync/cnb refs/sync/github 2> "$scratch/git.log"); then
+              echo '::error::Unable to merge GitHub and CNB automatically. Check the branch histories in a private workspace.'
+              exit 1
+            fi
+            merge_commit=$(git -c user.name='RusLink GitHub Sync' -c user.email='github-actions[bot]@users.noreply.github.com' \
+              commit-tree "$merge_tree" -p refs/sync/cnb -p refs/sync/github -m "Merge GitHub $SYNC_BRANCH into CNB")
+            git update-ref refs/sync/result "$merge_commit"
+          fi
+
+          push_options=(--porcelain)
+          if [[ "$SYNC_MODE" == preview ]]; then push_options+=(--dry-run); fi
+          if ! cnb_git push "${push_options[@]}" "$cnb_url" "refs/sync/result:$branch_ref" > "$scratch/git.log" 2>&1; then
+            echo '::error::CNB push failed. Check write permission, branch rules and concurrent updates.'
+            exit 1
+          fi
+          if [[ "$SYNC_MODE" == preview ]]; then
+            echo 'Preview passed. The CNB branch was not updated.'
+          else
+            echo 'The selected branch was synchronized to CNB.'
+          fi
