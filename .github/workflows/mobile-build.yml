@@ -49,7 +49,9 @@ on:
         default: false
 
 permissions:
-  contents: read
+  # Windows 平台把产物发布成本仓库的 GitHub Release，需要写权限；
+  # 其余平台仍只读源码并上传七牛。
+  contents: write
 
 concurrency:
   group: client-build-${{ inputs.platform == 'auto' && inputs.source_branch || github.run_id }}
