@@ -6,6 +6,20 @@ case "$SOURCE_BRANCH" in main|test) ;; *) echo 'Invalid source branch' >&2; exit
 case "$PLATFORM" in verify|auto|all|android|ios|macos|windows) ;; *) exit 1 ;; esac
 case "$TARGET_ENVIRONMENT" in test|prod) ;; *) exit 1 ;; esac
 
+# 环境与源分支绑定：测试包只能来自 test 分支，生产包只能来自 main 分支。
+# auto 模式的环境由源分支推导（main→prod、test→test），天然满足约束；
+# verify 只校验私库读取权限、不产出安装包，不施加此限制。
+if [[ "$PLATFORM" != auto && "$PLATFORM" != verify ]]; then
+  if [[ "$TARGET_ENVIRONMENT" == prod && "$SOURCE_BRANCH" != main ]]; then
+    echo 'Production builds must come from the main branch.' >&2
+    exit 1
+  fi
+  if [[ "$TARGET_ENVIRONMENT" == test && "$SOURCE_BRANCH" != test ]]; then
+    echo 'Test builds must come from the test branch.' >&2
+    exit 1
+  fi
+fi
+
 # Only trusted branch history is fetched. No private worktree, logs or artifacts are produced here.
 scratch=$(mktemp -d "$RUNNER_TEMP/ruslink.XXXXXX")
 trap 'rm -rf "$scratch"' EXIT
