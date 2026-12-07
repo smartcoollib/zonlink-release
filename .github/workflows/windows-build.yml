@@ -22,7 +22,8 @@ on:
         default: ''
 
 permissions:
-  contents: read
+  # 发布 GitHub Release 与上传资产需要写权限。
+  contents: write
 
 concurrency:
   group: windows-build-${{ inputs.environment }}
@@ -260,35 +261,35 @@ jobs:
           cd apps/mobile/build/windows/x64/runner/Release
           7z a -tzip -mx=7 "$DIST_DIR/${{ steps.version.outputs.zip_name }}" ./* > /dev/null
 
-      # 产物只上传七牛（不再用 Actions Artifacts，免费额度满了会让整个构建失败）。
-      # 七牛上传见 scripts/ci/qiniu_upload.sh。需在仓库 Settings → Secrets and
-      # variables → Actions 配置 secrets: QINIU_ACCESS_KEY / QINIU_SECRET_KEY /
-      # QINIU_BUCKET；variables（可选）: QINIU_ZONE / QINIU_SAVE_DIR / CDN_BASE_URL。
-      # 未配置凭证或上传失败时构建失败。
-      - name: Upload to Qiniu
+      # 产物发布为本仓库的 GitHub Release 资产（公开库，链接长期有效）。
+      # 不再上传七牛：Windows runner 到七牛的跨境上传经常掉到几十 KB/s，
+      # 单这一步就能占十分钟以上。安装器与绿色版作为同一个 Release 的两个资产。
+      - name: Publish GitHub Release
         if: inputs.publish
-        id: qiniu
+        id: release
         shell: bash
-        # 两个文件各自最多 3 域名 × 2 次 × 5 分钟，正常 1 分钟内完成。
         timeout-minutes: 10
         env:
-          QINIU_ACCESS_KEY: ${{ secrets.QINIU_ACCESS_KEY }}
-          QINIU_SECRET_KEY: ${{ secrets.QINIU_SECRET_KEY }}
-          QINIU_BUCKET: ${{ secrets.QINIU_BUCKET }}
-          QINIU_ZONE: ${{ vars.QINIU_ZONE }}
-          QINIU_SAVE_DIR: ${{ vars.QINIU_SAVE_DIR }}
-          # Windows runner 到 up 域名容易触发低速超时，先尝试同区域的 upload 域名。
-          QINIU_PREFER_BACKUP: 'true'
-          CDN_BASE_URL: ${{ secrets.CDN_BASE_URL }}
+          GH_TOKEN: ${{ github.token }}
+          VERSION_NAME: ${{ steps.version.outputs.version_name }}
+          BUILD_NUMBER: ${{ steps.version.outputs.build_number }}
+          SETUP_NAME: ${{ steps.version.outputs.setup_name }}
+          ZIP_NAME: ${{ steps.version.outputs.zip_name }}
         run: |
           exec 3>&1 >"$RUNNER_TEMP/client-build.log" 2>&1
-          zip_url=$(bash "$CI_SCRIPTS/qiniu_upload.sh" "$DIST_DIR/${{ steps.version.outputs.zip_name }}")
-          setup_url=$(bash "$CI_SCRIPTS/qiniu_upload.sh" "$DIST_DIR/${{ steps.version.outputs.setup_name }}")
-          printf '::add-mask::%s\n' "${zip_url}" >&3
-          echo "zip_url=${zip_url}" >> "$GITHUB_OUTPUT"
-          printf '::add-mask::%s\n' "${setup_url}" >&3
+          tag="windows-${ENV_LABEL}-v${VERSION_NAME}-${BUILD_NUMBER}-r${GITHUB_RUN_NUMBER}-a${GITHUB_RUN_ATTEMPT}"
+          args=(--repo "$GITHUB_REPOSITORY" --title "$tag"
+            --notes "ZoneLink Windows ${ENV_LABEL} ${VERSION_NAME}+${BUILD_NUMBER} @ ${GITHUB_SHA:0:7}")
+          if [ "$ENV_LABEL" = prod ]; then args+=(--latest); else args+=(--prerelease); fi
+          gh release create "$tag" "$DIST_DIR/$SETUP_NAME" "$DIST_DIR/$ZIP_NAME" "${args[@]}" >/dev/null \
+            || { cat "$RUNNER_TEMP/client-build.log" >&3; exit 1; }
+          setup_url="https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/$SETUP_NAME"
+          zip_url="https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/$ZIP_NAME"
+          printf '::add-mask::%s\n' "${setup_url}" "${zip_url}" >&3
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
           echo "setup_url=${setup_url}" >> "$GITHUB_OUTPUT"
-          echo 'Windows 安装器和 ZIP 已上传七牛' >> "$GITHUB_STEP_SUMMARY"
+          echo "zip_url=${zip_url}" >> "$GITHUB_OUTPUT"
+          echo "Windows 安装器和 ZIP 已发布到 GitHub Release: ${tag}" >> "$GITHUB_STEP_SUMMARY"
 
       # 在对应环境「版本发布」登记 sideload 版本（安装器应用内更新），失败不影响构建：
       # test 直接启用；prod 登记为 inactive，由管理员在 OMS 确认后启用（可同时设置
@@ -302,7 +303,7 @@ jobs:
         env:
           TEST_RELEASE_PUBLISH_TOKEN: ${{ secrets.TEST_RELEASE_PUBLISH_TOKEN }}
           PROD_RELEASE_PUBLISH_TOKEN: ${{ secrets.PROD_RELEASE_PUBLISH_TOKEN }}
-          SETUP_URL: ${{ steps.qiniu.outputs.setup_url }}
+          SETUP_URL: ${{ steps.release.outputs.setup_url }}
         run: |
           exec 3>&1 >"$RUNNER_TEMP/client-build.log" 2>&1
           status=$([ "$ENV_LABEL" = prod ] && echo inactive || echo active)
@@ -317,8 +318,8 @@ jobs:
         shell: bash
         env:
           VERSION: ${{ steps.version.outputs.version }}
-          ZIP_URL: ${{ steps.qiniu.outputs.zip_url }}
-          SETUP_URL: ${{ steps.qiniu.outputs.setup_url }}
+          ZIP_URL: ${{ steps.release.outputs.zip_url }}
+          SETUP_URL: ${{ steps.release.outputs.setup_url }}
         run: |
           exec 3>&1 >"$RUNNER_TEMP/client-build.log" 2>&1
           links=$(printf '**已签名安装包**（支持应用内更新）:\n[%s](%s)\n\n**绿色版（解压即用）**:\n[%s](%s)' \
