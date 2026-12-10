@@ -1,0 +1,332 @@
+name: Deploy Server
+run-name: Deploy Server · ${{ inputs.environment }} · ${{ inputs.mode }}
+
+# 服务端（api / admin-api / worker / jobs / migrate）的手动部署入口。
+#
+# 为什么放在本仓库：RusLink 是私有仓库，其 Actions 受账单额度限制；本仓库是公开的，
+# 托管 runner 免费。这里只做「拉源码 → 构建 → 推送 → 远程 compose」，不产出任何凭据。
+#
+# 与 CNB 流水线的关系：CNB 的 test/main 自动发布仍在跑，本 workflow 是独立的备用通道，
+# 用于 CNB 未触发或失败时手动补一次。两者都写同一个 /opt/ruslink-<env> 目录，
+# 所以下面加了与 CNB 相同的 flock 串行锁，避免并发部署互相覆盖。
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 目标环境
+        type: choice
+        required: true
+        default: test
+        options: [test, prod]
+      source_branch:
+        description: RusLink 源分支
+        type: choice
+        required: true
+        default: test
+        options: [test, main]
+      source_sha:
+        description: RusLink 完整提交 SHA（留空取所选分支最新提交）
+        type: string
+        required: false
+      mode:
+        description: preview 只构建不部署，deploy 构建并部署
+        type: choice
+        required: true
+        default: deploy
+        options: [preview, deploy]
+      admin_web:
+        description: 同时部署管理后台静态站点
+        type: boolean
+        default: false
+      skip_migrate:
+        description: 跳过数据库迁移（仅当确认无需变更时勾选）
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  # 同一环境的部署必须串行：两个并发任务会在远程同一目录上互相覆盖
+  # .env 与 compose 文件，且 migrate 可能与服务重启交错。
+  group: deploy-server-${{ inputs.environment }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.repository == 'smartcoollib/zonlink-release' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    environment: ${{ inputs.environment == 'prod' && 'server-prod' || 'server-test' }}
+    timeout-minutes: 40
+    env:
+      ENVIRONMENT: ${{ inputs.environment }}
+      MODE: ${{ inputs.mode }}
+      SOURCE_BRANCH: ${{ inputs.source_branch }}
+      SOURCE_SHA_INPUT: ${{ inputs.source_sha }}
+      DEPLOY_ADMIN_WEB: ${{ inputs.admin_web }}
+      SKIP_MIGRATE: ${{ inputs.skip_migrate }}
+      # 生产必须显式选择 main 分支；test 允许任意分支以便验证特性分支。
+      # 这条校验防的是「点错下拉框，在 test 上按了生产」这类误操作。
+      REQUIRE_MAIN: ${{ inputs.environment == 'prod' && '1' || '0' }}
+
+    steps:
+      - name: Validate inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$ENVIRONMENT" in test|prod) ;; *) echo '::error::Invalid environment'; exit 1 ;; esac
+          case "$MODE" in preview|deploy) ;; *) echo '::error::Invalid mode'; exit 1 ;; esac
+          case "$SOURCE_BRANCH" in test|main) ;; *) echo '::error::Invalid source branch'; exit 1 ;; esac
+          if [ "$REQUIRE_MAIN" = "1" ] && [ "$SOURCE_BRANCH" != "main" ]; then
+            echo '::error::Production deploys must use the main branch.'
+            exit 1
+          fi
+          if [ -n "$SOURCE_SHA_INPUT" ] && ! [[ "$SOURCE_SHA_INPUT" =~ ^[0-9a-f]{40}$ ]]; then
+            echo '::error::source_sha must be a full 40-character commit SHA.'
+            exit 1
+          fi
+
+      # RusLink 是私有仓库，用只读 deploy key 检出而不是把源码拷进本仓库。
+      - name: Checkout RusLink
+        uses: actions/checkout@v4
+        with:
+          repository: smartcoollib/RusLink
+          ref: ${{ inputs.source_sha || inputs.source_branch }}
+          ssh-key: ${{ secrets.RUSLINK_SOURCE_KEY }}
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Resolve the commit to deploy
+        id: target
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha="$(git rev-parse HEAD)"
+          if [ -n "$SOURCE_SHA_INPUT" ] && [ "$SOURCE_SHA_INPUT" != "$sha" ]; then
+            echo "::error::Checked-out commit $sha does not match the requested $SOURCE_SHA_INPUT."
+            exit 1
+          fi
+          # 镜像 tag 只用提交 SHA：与 CNB 的 test-<sha> 命名一致，回滚时改 tag 即可。
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "tag=$ENVIRONMENT-$sha" >> "$GITHUB_OUTPUT"
+          echo "Deploying $ENVIRONMENT from $sha"
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: backend/go.mod
+          cache-dependency-path: backend/go.sum
+
+      - name: Verify the backend
+        working-directory: backend
+        shell: bash
+        run: |
+          set -euo pipefail
+          # 与 CI 同等的门槛：编译不过或测试挂了就不该出现在服务器上。
+          go build ./...
+          go vet ./...
+          go test ./internal/attribution/... ./internal/account/... ./interfaces/http/... ./platform/config/...
+          test -z "$(gofmt -l $(git ls-files '*.go' | grep -v '^ent/' | grep -v '^adminent/'))"
+
+      - name: Build api / admin-api / worker / jobs / migrate
+        working-directory: backend
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p .cnb-bin
+          export CGO_ENABLED=0 GOOS=linux GOARCH=amd64
+          for target in api admin-api worker jobs migrate; do
+            echo "building $target"
+            go build -trimpath -ldflags="-s -w" -o ".cnb-bin/$target" "./cmd/$target"
+          done
+          file .cnb-bin/api
+
+      - name: Build admin-web
+        if: inputs.admin_web
+        working-directory: apps/admin-web
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm ci --no-audit --no-fund
+          npm run build
+
+      # 登录 GHCR 只在推送镜像时需要；preview 模式只验证构建，不触碰 registry。
+      - name: Log in to GHCR
+        if: inputs.mode == 'deploy'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GHCR_TOKEN }}
+
+      - name: Push images
+        if: inputs.mode == 'deploy'
+        working-directory: backend
+        shell: bash
+        env:
+          TAG: ${{ steps.target.outputs.tag }}
+        run: |
+          set -euo pipefail
+          # 复用 Dockerfile 的 precompiled 阶段：二进制已经交叉编译好，
+          # 这套镜像构建不需要 QEMU，几秒就能出。
+          for target in api admin-api worker jobs migrate; do
+            image="ghcr.io/smartcoollib/ruslink-$target:$TAG"
+            echo "building $image"
+            docker build --target precompiled --build-arg "TARGET=$target" -t "$image" .
+            docker push "$image"
+          done
+
+      - name: Install SSH key
+        if: inputs.mode == 'deploy'
+        uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: ${{ secrets[inputs.environment == 'prod' && 'PROD_SSH_PRIVATE_KEY' || 'TEST_SSH_PRIVATE_KEY'] }}
+
+      - name: Trust the target host
+        if: inputs.mode == 'deploy'
+        shell: bash
+        env:
+          TARGET_HOST: ${{ inputs.environment == 'prod' && secrets.PROD_SSH_HOST || secrets.TEST_SSH_HOST }}
+          # 固定指纹而不是 ssh-keyscan：扫描结果可被中间人替换，起不到校验作用。
+          TARGET_FINGERPRINT: ${{ inputs.environment == 'prod' && secrets.PROD_SSH_HOST_KEY || secrets.TEST_SSH_HOST_KEY }}
+        run: |
+          set -euo pipefail
+          : "${TARGET_HOST:?Missing target host}"
+          : "${TARGET_FINGERPRINT:?Missing target host key}"
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$TARGET_FINGERPRINT" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
+
+      - name: Deploy on the target host
+        if: inputs.mode == 'deploy'
+        shell: bash
+        env:
+          TARGET_HOST: ${{ inputs.environment == 'prod' && secrets.PROD_SSH_HOST || secrets.TEST_SSH_HOST }}
+          TARGET_USER: ${{ inputs.environment == 'prod' && secrets.PROD_SSH_USER || secrets.TEST_SSH_USER }}
+          GHCR_USER: ${{ github.repository_owner }}
+          GHCR_TOKEN: ${{ secrets.GHCR_TOKEN }}
+          TAG: ${{ steps.target.outputs.tag }}
+          SHA: ${{ steps.target.outputs.sha }}
+        run: |
+          set -euo pipefail
+          : "${TARGET_HOST:?Missing target host}"
+          : "${TARGET_USER:?Missing target user}"
+          : "${GHCR_TOKEN:?Missing GHCR token}"
+
+          # 令牌经 stdin 传给远程，避免出现在进程参数里（ps 可见）。
+          printf '%s' "$GHCR_TOKEN" | ssh -o BatchMode=yes "$TARGET_USER@$TARGET_HOST" \
+            "docker login ghcr.io -u '$GHCR_USER' --password-stdin" >/dev/null
+
+          ssh -o BatchMode=yes "$TARGET_USER@$TARGET_HOST" 'bash -s' <<REMOTE
+          set -euo pipefail
+          channel='$ENVIRONMENT'
+          tag='$TAG'
+          sha='$SHA'
+          admin_web='$DEPLOY_ADMIN_WEB'
+          skip_migrate='$SKIP_MIGRATE'
+          dir="/opt/ruslink-\$channel"
+          cd "\$dir"
+
+          # 与 CNB 部署共用同一把锁：两个通道写同一个目录，必须串行。
+          exec 9>.deploy.lock
+          flock -n 9 || { echo '::error::Another deployment is running on this host' >&2; exit 1; }
+
+          env_file=".env.\$channel"
+          test -s "\$env_file" || { echo "::error::\$env_file is missing on the host" >&2; exit 1; }
+          test -s docker-compose.yml || { echo '::error::docker-compose.yml is missing on the host' >&2; exit 1; }
+
+          stamp=\$(date +%Y%m%d%H%M%S)
+          cp -p "\$env_file" "\$env_file.bak.gh-\$stamp"
+          cp -p docker-compose.yml "docker-compose.yml.bak.gh-\$stamp"
+
+          # 回滚由 trap 兜底：迁移失败或新容器起不来时恢复 .env 并重启旧版本，
+          # 而不是把服务器留在半更新状态。
+          rollback() {
+            result=\$?
+            trap - ERR EXIT
+            echo '::warning::Deployment failed, rolling back to the previous release' >&2
+            cp -p "\$env_file.bak.gh-\$stamp" "\$env_file"
+            cp -p "docker-compose.yml.bak.gh-\$stamp" docker-compose.yml
+            cp "\$env_file" .env
+            docker compose up -d api admin-api worker jobs || true
+            exit "\$result"
+          }
+          trap rollback ERR
+
+          # 只替换本 workflow 管理的 tag，其余配置（数据库、密钥等）保持原样。
+          update_tag() {
+            key="\$1"
+            grep -v "^\${key}=" "\$env_file" > "\$env_file.next" || true
+            printf '%s=%s\n' "\$key" "ghcr.io/smartcoollib/ruslink-\$2:\$tag" >> "\$env_file.next"
+            mv "\$env_file.next" "\$env_file"
+          }
+          # compose 用 IMAGE_REGISTRY + 目标名拼镜像地址，所以 registry 要跟着换。
+          grep -v '^IMAGE_REGISTRY=' "\$env_file" > "\$env_file.next" || true
+          printf 'IMAGE_REGISTRY=%s\n' 'ghcr.io/smartcoollib' >> "\$env_file.next"
+          mv "\$env_file.next" "\$env_file"
+          perl -0pi -e 's/^([A-Z_]+)_IMAGE_TAG=.*\$/\$1_IMAGE_TAG='"\$tag"'/m' "\$env_file"
+          cp "\$env_file" .env
+          chmod 600 .env
+
+          docker compose pull api admin-api worker jobs migrate
+
+          if [ "\$skip_migrate" != 'true' ]; then
+            echo 'Running database migrations'
+            docker compose run --rm -T migrate </dev/null
+          else
+            echo '::warning::Migrations skipped by request'
+          fi
+
+          docker compose up -d api admin-api worker jobs
+
+          if [ "\$admin_web" = 'true' ]; then
+            echo '::warning::admin-web is deployed by CNB; this workflow only updates the backend'
+          fi
+
+          wait_ready() {
+            name="\$1"; port="\$2"
+            for attempt in \$(seq 1 30); do
+              if curl -fsS --max-time 5 "http://127.0.0.1:\${port}/health/ready" >/dev/null 2>&1; then
+                echo "\$name is ready"
+                return 0
+              fi
+              echo "waiting for \$name, attempt \$attempt/30"
+              sleep 2
+            done
+            echo "::error::\$name did not become ready" >&2
+            docker compose logs --tail=120 api admin-api >&2 || true
+            return 1
+          }
+          if [ "\$channel" = 'prod' ]; then api_port=18080; admin_port=18081; else api_port=18090; admin_port=18091; fi
+          wait_ready api "\$api_port"
+          wait_ready admin-api "\$admin_port"
+
+          printf '%s\n' "\$sha" > .gh-release-sha
+          trap - ERR
+          echo "Deployed \$sha to \$channel"
+          REMOTE
+
+      - name: Summarize
+        shell: bash
+        env:
+          TAG: ${{ steps.target.outputs.tag }}
+          SHA: ${{ steps.target.outputs.sha }}
+        run: |
+          {
+            echo "### Deploy Server"
+            echo ""
+            echo "| 项目 | 值 |"
+            echo "|---|---|"
+            echo "| 环境 | \`$ENVIRONMENT\` |"
+            echo "| 模式 | \`$MODE\` |"
+            echo "| 源分支 | \`$SOURCE_BRANCH\` |"
+            echo "| 提交 | \`$SHA\` |"
+            echo "| 镜像 tag | \`$TAG\` |"
+            echo ""
+            if [ "$MODE" = "preview" ]; then
+              echo "预览模式：构建与测试已通过，未推送镜像、未改动服务器。"
+            else
+              echo "部署完成。回滚方式：把目标机 \`.env.<env>\` 里的 \`*_IMAGE_TAG\` 改回上一版并 \`docker compose up -d\`。"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
