@@ -272,3 +272,15 @@ jobs:
           fi
           rm -rf apps/mobile/build/ios
           if [ -n "${DIST_DIR:-}" ]; then rm -rf "$DIST_DIR"; fi
+
+      # 失败时把被重定向的构建日志上传成 artifact。
+      # 所有步骤都用 exec 把输出写到 $RUNNER_TEMP/client-build.log，
+      # 不上传的话 GitHub 日志里只剩 "Process completed with exit code 1"，无法定位。
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-build-log-${{ inputs.environment }}-${{ inputs.source_sha }}
+          path: ${{ runner.temp }}/client-build.log
+          if-no-files-found: warn
+          retention-days: 7
