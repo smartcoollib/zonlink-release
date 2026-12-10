@@ -67,10 +67,14 @@ jobs:
           build_number: ${{ inputs.build_number }}
           flutter_version: ${{ vars.FLUTTER_VERSION || '3.44.6' }}
 
+      - name: Reset build log
+        run: |
+          : >"$RUNNER_TEMP/client-build.log"
+
       - name: Send start notification
         if: inputs.publish
         run: |
-          exec 3>&1 >"$RUNNER_TEMP/client-build.log" 2>&1
+          exec 3>&1 >>"$RUNNER_TEMP/client-build.log" 2>&1
           bash "$CI_SCRIPTS/wecom_notify.sh" <<EOF
           ## 🔨 iOS 开始编译
           **环境**: ${ENV_LABEL}
@@ -80,7 +84,7 @@ jobs:
 
       - name: Select Xcode
         run: |
-          exec 3>&1 >"$RUNNER_TEMP/client-build.log" 2>&1
+          exec 3>&1 >>"$RUNNER_TEMP/client-build.log" 2>&1
           sudo xcode-select -s /Applications/Xcode_26.2.app/Contents/Developer
           xcodebuild -version
 
@@ -95,7 +99,7 @@ jobs:
       - name: Install dependencies
         working-directory: apps/mobile
         run: |
-          exec 3>&1 >"$RUNNER_TEMP/client-build.log" 2>&1
+          exec 3>&1 >>"$RUNNER_TEMP/client-build.log" 2>&1
           flutter --version
           # TIMPush 只支持 CocoaPods，让聊天插件也使用 Pods，避免重复嵌入 ImSDK_Plus。
           flutter config --no-enable-swift-package-manager
@@ -116,14 +120,14 @@ jobs:
           IOS_MAIN_PROFILE_BASE64: ${{ secrets.IOS_MAIN_PROFILE_BASE64 }}
           IOS_SHARE_PROFILE_BASE64: ${{ secrets.IOS_SHARE_PROFILE_BASE64 }}
         run: |
-          exec >"$RUNNER_TEMP/client-build.log" 2>&1
+          exec >>"$RUNNER_TEMP/client-build.log" 2>&1
           python3 "$CI_SCRIPTS/prepare_ios_signing.py"
 
       - name: Import distribution identity into temporary keychain
         env:
           IOS_CERTIFICATE_PASSWORD: ${{ secrets.IOS_CERTIFICATE_PASSWORD }}
         run: |
-          exec 3>&1 >"$RUNNER_TEMP/client-build.log" 2>&1
+          exec 3>&1 >>"$RUNNER_TEMP/client-build.log" 2>&1
           keychain_password=$(cat "$IOS_SIGNING_DIR/keychain-password")
           security create-keychain -p "$keychain_password" "$IOS_KEYCHAIN_PATH"
           security set-keychain-settings -lut 21600 "$IOS_KEYCHAIN_PATH"
@@ -160,7 +164,7 @@ jobs:
       - name: Configure manual signing for app and Share Extension
         working-directory: apps/mobile/ios
         run: |
-          exec 3>&1 >"$RUNNER_TEMP/client-build.log" 2>&1
+          exec 3>&1 >>"$RUNNER_TEMP/client-build.log" 2>&1
           bundle exec ruby - <<'RUBY'
           require 'xcodeproj'
           project = Xcodeproj::Project.open('Runner.xcodeproj')
@@ -186,13 +190,13 @@ jobs:
         env:
           REQUESTED_BUILD_NUMBER: ${{ inputs.build_number }}
         run: |
-          exec >"$RUNNER_TEMP/client-build.log" 2>&1
+          exec >>"$RUNNER_TEMP/client-build.log" 2>&1
           bundle exec fastlane resolve_build_number
 
       - name: Build IPA
         working-directory: apps/mobile
         run: |
-          exec 3>&1 >"$RUNNER_TEMP/client-build.log" 2>&1
+          exec 3>&1 >>"$RUNNER_TEMP/client-build.log" 2>&1
           flutter build ipa --release \
             "--build-name=$BUILD_NAME" "--build-number=$BUILD_NUMBER" \
             "--export-options-plist=$IOS_EXPORT_OPTIONS_PATH" \
@@ -201,7 +205,7 @@ jobs:
       - name: Verify IPA environment and version
         id: package
         run: |
-          exec 3>&1 >"$RUNNER_TEMP/client-build.log" 2>&1
+          exec 3>&1 >>"$RUNNER_TEMP/client-build.log" 2>&1
           ipa_files=(apps/mobile/build/ios/ipa/*.ipa)
           [ "${#ipa_files[@]}" -eq 1 ] && [ -f "${ipa_files[0]}" ] || { echo 'IPA 产物不唯一或不存在'; exit 1; }
           verify="$DIST_DIR/verify"
@@ -226,7 +230,7 @@ jobs:
         env:
           IPA_PATH: ${{ steps.package.outputs.ipa_path }}
         run: |
-          exec 3>&1 >"$RUNNER_TEMP/client-build.log" 2>&1
+          exec 3>&1 >>"$RUNNER_TEMP/client-build.log" 2>&1
           bundle exec fastlane upload "ipa:$IPA_PATH"
           echo 'IPA 已上传 TestFlight' >> "$GITHUB_STEP_SUMMARY"
 
@@ -238,7 +242,7 @@ jobs:
           PROD_RELEASE_PUBLISH_TOKEN: ${{ secrets.PROD_RELEASE_PUBLISH_TOKEN }}
           IOS_STORE_URL: ${{ secrets.IOS_STORE_URL }}
         run: |
-          exec 3>&1 >"$RUNNER_TEMP/client-build.log" 2>&1
+          exec 3>&1 >>"$RUNNER_TEMP/client-build.log" 2>&1
           python3 "$CI_SCRIPTS/register_app_release.py" --env "$ENV_LABEL" \
             --platform ios --status inactive --version "$BUILD_NAME" --build "$BUILD_NUMBER"
 
@@ -248,7 +252,7 @@ jobs:
           RESULT: ${{ job.status }}
           TARGET_ENVIRONMENT: ${{ inputs.environment }}
         run: |
-          exec 3>&1 >"$RUNNER_TEMP/client-build.log" 2>&1
+          exec 3>&1 >>"$RUNNER_TEMP/client-build.log" 2>&1
           [ -f "$CI_SCRIPTS/wecom_notify.sh" ] || exit 0
           bash "$CI_SCRIPTS/wecom_notify.sh" <<EOF
           ## iOS 编译 ${RESULT}
@@ -260,7 +264,7 @@ jobs:
       - name: Clean build artifacts
         if: always()
         run: |
-          exec 3>&1 >"$RUNNER_TEMP/client-build.log" 2>&1
+          exec 3>&1 >>"$RUNNER_TEMP/client-build.log" 2>&1
           if [ -n "${IOS_KEYCHAIN_PATH:-}" ] && [ -f "$IOS_KEYCHAIN_PATH" ]; then
             security delete-keychain "$IOS_KEYCHAIN_PATH"
           fi
