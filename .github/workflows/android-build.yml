@@ -126,6 +126,9 @@ jobs:
       - name: Install Android build tools
         run: |
           exec >"$RUNNER_TEMP/client-build.log" 2>&1
+          # 新版 cmdline-tools 可能引入新许可证，setup-android 不一定全部接受，
+          # 用 yes 管道兜底，确保无交互。
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
           sdkmanager 'platforms;android-36' 'build-tools;36.0.0' 'ndk;28.2.13676358'
 
       - name: Check toolchain and inputs
