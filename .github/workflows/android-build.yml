@@ -122,12 +122,13 @@ jobs:
         uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
         with:
           packages: platform-tools
+          accept-android-sdk-licenses: false
 
-      - name: Install Android build tools
+      # setup-android action 有时无法自动接受新版 cmdline-tools 带来的许可证，
+      # 显式用 yes 管道全部接受，再安装工具链。
+      - name: Accept Android SDK licenses and install build tools
         run: |
           exec >"$RUNNER_TEMP/client-build.log" 2>&1
-          # 新版 cmdline-tools 可能引入新许可证，setup-android 不一定全部接受，
-          # 用 yes 管道兜底，确保无交互。
           yes | sdkmanager --licenses >/dev/null 2>&1 || true
           sdkmanager 'platforms;android-36' 'build-tools;36.0.0' 'ndk;28.2.13676358'
 
