@@ -11,13 +11,14 @@ runs:
       with:
         repository: smartcoollib/RusLink
         # 仅在审核发布工具的改动后更新，不使用打包请求传入的 source_sha。
-        ref: fcd47d82d045d06407eb9115753d7a62abd15f0b
+        ref: e339b7c2c22a58170a54703afac770631c767183
         ssh-key: ${{ inputs.source-key }}
         persist-credentials: false
         path: .release-tools
         sparse-checkout: |
           /apps/mobile/scripts/ci/register_app_release.py
           /apps/mobile/scripts/ci/generate_release_history.py
+          /apps/mobile/scripts/ci/testflight_link.cjs
           /docs/agreements/releases.html
           /docs/agreements/releases.seed.json
         sparse-checkout-cone-mode: false

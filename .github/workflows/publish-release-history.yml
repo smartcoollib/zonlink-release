@@ -83,6 +83,14 @@ jobs:
           print(f"{target}: {len(entry['releases'])} 条版本记录")
           PY
 
+      - name: Look up an existing public TestFlight invitation
+        if: env.ENV_LABEL == 'test'
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+        run: node apps/mobile/scripts/ci/testflight_link.cjs "$HISTORY_DIR/releases.json"
+
       - name: Sync release page and data
         env:
           AGREEMENTS_SSH_PRIVATE_KEY: ${{ secrets.AGREEMENTS_SSH_PRIVATE_KEY }}
