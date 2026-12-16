@@ -44,13 +44,11 @@ echo 'Verified the requested commit belongs to the trusted source branch.'
 if [[ "$PLATFORM" == verify ]]; then exit 0; fi
 
 build_environment=$TARGET_ENVIRONMENT
-ios_environment=$TARGET_ENVIRONMENT
 baseline=''
 superseded=false
 if [[ "$PLATFORM" == auto ]]; then
   build_environment=test
   if [[ "$SOURCE_BRANCH" == main ]]; then build_environment=prod; fi
-  ios_environment=prod
 
   # Compare against the last successful automatic release, including changes
   # from failed or skipped intermediate dispatches.
@@ -77,7 +75,7 @@ if [[ -n "$baseline" ]]; then
 fi
 
 {
-  printf 'environment=%s\nios_environment=%s\n' "$build_environment" "$ios_environment"
+  printf 'environment=%s\n' "$build_environment"
   for target in android ios macos windows; do
     selected=false
     if [[ "$PLATFORM" == all || "$PLATFORM" == "$target" ]]; then

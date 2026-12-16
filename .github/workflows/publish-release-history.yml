@@ -1,0 +1,116 @@
+name: Publish Release History
+run-name: Refresh release history · ${{ inputs.environment }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 仅更新所选环境，另一侧沿用线上数据
+        required: true
+        default: test
+        type: choice
+        options: [test, prod]
+  workflow_call:
+    inputs:
+      environment:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+# 两个环境共用同一份 JSON，从读取线上快照到校验发布结果必须互斥。
+concurrency:
+  group: deploy-agreements
+  cancel-in-progress: false
+  queue: max
+
+jobs:
+  publish:
+    if: github.repository == 'smartcoollib/zonlink-release' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: client-release
+    defaults:
+      run:
+        shell: bash
+        working-directory: .release-tools
+    env:
+      ENV_LABEL: ${{ inputs.environment }}
+      DOC_URL: https://doc.kkqiyue.com/agreements
+      HISTORY_DIR: ${{ github.workspace }}/.release-history
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/release-tools
+        with:
+          source-key: ${{ secrets.RUSLINK_SOURCE_KEY }}
+
+      - name: Fetch current history
+        run: |
+          set -euo pipefail
+          case "$ENV_LABEL" in test|prod) ;; *) echo '::error::无效发布环境'; exit 1 ;; esac
+          mkdir "$HISTORY_DIR"
+          curl -fsSL --proto '=https' --max-time 30 --retry 3 --retry-all-errors \
+            "$DOC_URL/releases.json?t=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-before" \
+            -o "$HISTORY_DIR/previous.json"
+
+      - name: Generate and validate one environment
+        env:
+          RELEASE_PUBLISH_TOKEN: ${{ secrets.RELEASE_PUBLISH_TOKEN }}
+          RELEASE_HISTORY_SEED: docs/agreements/releases.seed.json
+        run: |
+          set -euo pipefail
+          : "${RELEASE_PUBLISH_TOKEN:?Missing RELEASE_PUBLISH_TOKEN}"
+          python3 apps/mobile/scripts/ci/generate_release_history.py \
+            --environment "$ENV_LABEL" --previous "$HISTORY_DIR/previous.json" \
+            --output "$HISTORY_DIR/releases.json"
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          directory = Path(os.environ["HISTORY_DIR"])
+          previous = json.loads((directory / "previous.json").read_text())["environments"]
+          current = json.loads((directory / "releases.json").read_text())["environments"]
+          target, other = ("test", "release") if os.environ["ENV_LABEL"] == "test" else ("release", "test")
+          entry = current[target]
+          if entry.get("skipped") or entry.get("error") or not isinstance(entry.get("releases"), list):
+              raise SystemExit("所选环境未成功拉取，拒绝覆盖站点")
+          if current[other] != previous[other]:
+              raise SystemExit("另一环境的发版记录被更改，拒绝覆盖站点")
+          print(f"{target}: {len(entry['releases'])} 条版本记录")
+          PY
+
+      - name: Sync release page and data
+        env:
+          AGREEMENTS_SSH_PRIVATE_KEY: ${{ secrets.AGREEMENTS_SSH_PRIVATE_KEY }}
+          AGREEMENTS_HOST: ${{ secrets.AGREEMENTS_HOST }}
+        run: |
+          set -euo pipefail
+          : "${AGREEMENTS_SSH_PRIVATE_KEY:?}" "${AGREEMENTS_HOST:?}"
+          ssh_dir=$(mktemp -d)
+          trap 'rm -rf "$ssh_dir"' EXIT
+          umask 077
+          printf '%s\n' "$AGREEMENTS_SSH_PRIVATE_KEY" > "$ssh_dir/key"
+          ssh-keyscan -H "$AGREEMENTS_HOST" > "$ssh_dir/known_hosts" 2>/dev/null
+          # 服务端 rrsync 将 / 限制为协议站目录，仅同步这两个文件。
+          rsync -rlc --chmod=D755,F644 \
+            -e "ssh -i $ssh_dir/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$ssh_dir/known_hosts" \
+            docs/agreements/releases.html "$HISTORY_DIR/releases.json" "root@${AGREEMENTS_HOST}:/"
+
+      - name: Verify both published files
+        run: |
+          set -euo pipefail
+          for local_file in docs/agreements/releases.html "$HISTORY_DIR/releases.json"; do
+            name=$(basename "$local_file")
+            curl -fsSL --proto '=https' --max-time 30 --retry 3 --retry-all-errors \
+              "$DOC_URL/$name?t=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-after" \
+              -o "$HISTORY_DIR/online-$name"
+            cmp -s "$local_file" "$HISTORY_DIR/online-$name" || {
+              echo "::error::线上 $name 与本次生成的内容不一致"
+              exit 1
+            }
+          done
+          echo "发版页及数据已验证（$ENV_LABEL）" >> "$GITHUB_STEP_SUMMARY"

@@ -19,7 +19,7 @@ on:
         default: verify
         options: [all, macos, windows, ios, android, auto, verify]
       environment:
-        description: 后端环境（test 对应 staging 配置）
+        description: 后端环境（auto 按源分支决定，main 为 prod，test 为 test）
         type: choice
         default: test
         options: [test, prod]
@@ -68,7 +68,6 @@ jobs:
       contents: read
     outputs:
       environment: ${{ steps.select.outputs.environment }}
-      ios_environment: ${{ steps.select.outputs.ios_environment }}
       android: ${{ steps.select.outputs.android }}
       ios: ${{ steps.select.outputs.ios }}
       macos: ${{ steps.select.outputs.macos }}
@@ -88,6 +87,18 @@ jobs:
           PLATFORM: ${{ inputs.platform }}
           TARGET_ENVIRONMENT: ${{ inputs.environment }}
         run: bash .github/scripts/select-client-build.sh
+      - name: Check release registration credentials
+        if: >-
+          inputs.publish && (steps.select.outputs.android == 'true' || steps.select.outputs.ios == 'true' ||
+          steps.select.outputs.macos == 'true' || steps.select.outputs.windows == 'true')
+        env:
+          RELEASE_PUBLISH_TOKEN: ${{ secrets.RELEASE_PUBLISH_TOKEN }}
+        run: |
+          token="${RELEASE_PUBLISH_TOKEN//[[:space:]]/}"
+          if (( ${#token} < 32 )); then
+            echo '::error::client-release 的 RELEASE_PUBLISH_TOKEN 缺失或过短，停止发布'
+            exit 1
+          fi
 
   android:
     name: Android (${{ matrix.format }})
@@ -117,7 +128,7 @@ jobs:
     with:
       source_sha: ${{ inputs.source_sha }}
       publish: ${{ inputs.publish }}
-      environment: ${{ needs.prepare.outputs.ios_environment }}
+      environment: ${{ needs.prepare.outputs.environment }}
       build_name: ${{ inputs.build_name || '' }}
       build_number: ${{ inputs.build_number || '' }}
 
@@ -141,7 +152,20 @@ jobs:
     with:
       source_sha: ${{ inputs.source_sha }}
       publish: ${{ inputs.publish }}
-      cancel_running: ${{ inputs.platform == 'auto' && inputs.source_branch == 'test' }}
       environment: ${{ needs.prepare.outputs.environment }}
       build_name: ${{ inputs.build_name || '' }}
       build_number: ${{ inputs.build_number || '' }}
+
+  # 等所有选中的平台都完成登记。部分平台失败时，仍刷新已发布的记录。
+  release-history:
+    needs: [prepare, android, ios, macos, windows]
+    if: >-
+      ${{ !cancelled() && inputs.publish && needs.prepare.result == 'success' &&
+          (needs.prepare.outputs.android == 'true' || needs.prepare.outputs.ios == 'true' ||
+           needs.prepare.outputs.macos == 'true' || needs.prepare.outputs.windows == 'true') }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/publish-release-history.yml
+    secrets: inherit
+    with:
+      environment: ${{ needs.prepare.outputs.environment }}
