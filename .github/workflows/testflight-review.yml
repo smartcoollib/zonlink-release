@@ -1,0 +1,42 @@
+name: TestFlight Beta Review
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 核查或提交本次已授权的测试构建
+        type: choice
+        options: [inspect, submit-1.0.8-64]
+        default: inspect
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: testflight-beta-review
+  cancel-in-progress: false
+
+jobs:
+  review:
+    if: github.repository == 'smartcoollib/zonlink-release' && github.ref == 'refs/heads/main' && github.actor == 'daodao97'
+    environment: client-release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: smartcoollib/RusLink
+          ref: 78785640062cf6e629274ce9ff7df7b19ad7e763
+          ssh-key: ${{ secrets.RUSLINK_SOURCE_KEY }}
+          persist-credentials: false
+          sparse-checkout: |
+            /apps/mobile/scripts/ci/review_testflight.cjs
+            /apps/mobile/scripts/ci/testflight_link.cjs
+          sparse-checkout-cone-mode: false
+      - name: Verify beta review and public group
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+          MODE: ${{ inputs.mode }}
+        run: node apps/mobile/scripts/ci/review_testflight.cjs
