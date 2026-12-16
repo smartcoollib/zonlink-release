@@ -1,0 +1,23 @@
+name: Checkout release tools
+description: 固定版本登记脚本和发版页，历史客户端提交也按相同规则发布
+inputs:
+  source-key:
+    description: Read-only source deploy key
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      with:
+        repository: smartcoollib/RusLink
+        # 仅在审核发布工具的改动后更新，不使用打包请求传入的 source_sha。
+        ref: 3800ad2453a073cc0125a94ee8ee8faab75d19db
+        ssh-key: ${{ inputs.source-key }}
+        persist-credentials: false
+        path: .release-tools
+        sparse-checkout: |
+          /apps/mobile/scripts/ci/register_app_release.py
+          /apps/mobile/scripts/ci/generate_release_history.py
+          /docs/agreements/releases.html
+          /docs/agreements/releases.seed.json
+        sparse-checkout-cone-mode: false

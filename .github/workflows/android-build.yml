@@ -34,6 +34,7 @@ concurrency:
   # 同一环境的 APK 发布保持串行，AAB 可以和 APK 同时构建。
   group: client-build-android-${{ inputs.environment }}-${{ inputs.format }}
   cancel-in-progress: false
+  queue: max
 
 jobs:
   build:
@@ -79,6 +80,10 @@ jobs:
         with:
           path: .release
           persist-credentials: false
+      - uses: ./.release/.github/actions/release-tools
+        if: inputs.publish
+        with:
+          source-key: ${{ secrets.RUSLINK_SOURCE_KEY }}
       - uses: ./.release/.github/actions/mobile-setup
         with:
           platform: android
@@ -235,9 +240,9 @@ jobs:
           QINIU_PREFER_BACKUP: 'true'
           QINIU_SAVE_DIR: ${{ vars.QINIU_SAVE_DIR }}
           CDN_BASE_URL: ${{ secrets.CDN_BASE_URL }}
-          TEST_RELEASE_PUBLISH_TOKEN: ${{ secrets.TEST_RELEASE_PUBLISH_TOKEN }}
-          PROD_RELEASE_PUBLISH_TOKEN: ${{ secrets.PROD_RELEASE_PUBLISH_TOKEN }}
+          RELEASE_PUBLISH_TOKEN: ${{ secrets.RELEASE_PUBLISH_TOKEN }}
         run: |
+          : "${RELEASE_PUBLISH_TOKEN:?Missing RELEASE_PUBLISH_TOKEN}"
           exec 3>&1 >"$RUNNER_TEMP/client-build.log" 2>&1
           download_links="$RUNNER_TEMP/android-download-links.md"
           : > "$download_links"
@@ -261,34 +266,11 @@ jobs:
             release_args=(--env "$ENV_LABEL" --platform android --channel "$channel" --status "$status"
                           --version "$BUILD_NAME" --build "$BUILD_NUMBER")
             if [ "$channel" = sideload ]; then release_args+=(--file "$file" --download-url "$url"); fi
-            python3 "$CI_SCRIPTS/register_app_release.py" "${release_args[@]}" || echo '::warning::版本登记失败'
+            python3 .release-tools/apps/mobile/scripts/ci/register_app_release.py "${release_args[@]}" || {
+              echo '::error::Android 版本登记失败' >&3
+              exit 1
+            }
           done
-
-
-      - name: Refresh release history
-        if: success()
-        continue-on-error: true
-        env:
-          TEST_RELEASE_PUBLISH_TOKEN: ${{ secrets.TEST_RELEASE_PUBLISH_TOKEN }}
-          PROD_RELEASE_PUBLISH_TOKEN: ${{ secrets.PROD_RELEASE_PUBLISH_TOKEN }}
-          AGREEMENTS_SSH_PRIVATE_KEY: ${{ secrets.AGREEMENTS_SSH_PRIVATE_KEY }}
-          AGREEMENTS_HOST: ${{ secrets.AGREEMENTS_HOST }}
-          RELEASE_HISTORY_SEED: docs/agreements/releases.seed.json
-        run: |
-          : "${AGREEMENTS_SSH_PRIVATE_KEY:?}" "${AGREEMENTS_HOST:?}"
-          # 拉取主仓库 docs/agreements（脚本和 seed 文件）到临时目录
-          tmp_docs="$RUNNER_TEMP/ruslink-agreements"
-          git clone --depth 1 --filter=blob:none --sparse             https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/smartcoollib/RusLink.git             "$tmp_docs" 2>/dev/null
-          cd "$tmp_docs"
-          git sparse-checkout set docs/agreements apps/mobile/scripts/ci
-          # 生成 releases.json
-          TEST_RELEASE_PUBLISH_TOKEN="$TEST_RELEASE_PUBLISH_TOKEN"           PROD_RELEASE_PUBLISH_TOKEN="$PROD_RELEASE_PUBLISH_TOKEN"           RELEASE_HISTORY_SEED="$RELEASE_HISTORY_SEED"           python3 apps/mobile/scripts/ci/generate_release_history.py --output docs/agreements/releases.json
-          # rsync 到 doc 站
-          mkdir -p ~/.ssh
-          printf '%s' "$AGREEMENTS_SSH_PRIVATE_KEY" > ~/.ssh/zl_agree && chmod 600 ~/.ssh/zl_agree
-          ssh-keyscan -H "$AGREEMENTS_HOST" >> ~/.ssh/known_hosts 2>/dev/null
-          rsync -rlc --exclude '.DS_Store' -e "ssh -i ~/.ssh/zl_agree"             docs/agreements/releases.json "root@$AGREEMENTS_HOST:/"
-          echo "releases.json synced"
 
       - name: Send result notification
         if: inputs.publish && always()

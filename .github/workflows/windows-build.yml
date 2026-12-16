@@ -2,9 +2,6 @@ name: Windows Build
 on:
   workflow_call:
     inputs:
-      cancel_running:
-        type: boolean
-        default: false
       publish:
         type: boolean
         default: true
@@ -27,8 +24,8 @@ permissions:
 
 concurrency:
   group: windows-build-${{ inputs.environment }}
-  # test 上新推送取消旧构建；main 出的是 prod 包，不取消。
-  cancel-in-progress: ${{ inputs.cancel_running }}
+  cancel-in-progress: false
+  queue: max
 
 jobs:
   build:
@@ -60,6 +57,10 @@ jobs:
         with:
           path: .release
           persist-credentials: false
+      - uses: ./.release/.github/actions/release-tools
+        if: inputs.publish
+        with:
+          source-key: ${{ secrets.RUSLINK_SOURCE_KEY }}
 
       - name: Prepare environment and version
         uses: ./.release/.github/actions/mobile-setup
@@ -291,53 +292,29 @@ jobs:
           echo "zip_url=${zip_url}" >> "$GITHUB_OUTPUT"
           echo "Windows 安装器和 ZIP 已发布到 GitHub Release: ${tag}" >> "$GITHUB_STEP_SUMMARY"
 
-      # 在对应环境「版本发布」登记 sideload 版本（安装器应用内更新），失败不影响构建：
+      # 在对应环境「版本发布」登记 sideload 版本（安装器应用内更新）：
       # test 直接启用；prod 登记为 inactive，由管理员在 OMS 确认后启用（可同时设置
       # 强制更新）。Microsoft Store 的 EXE 产品由商店引导用户安装同一个安装器，
       # 之后的更新都走应用内更新，不再单独登记 store 渠道。
       # windows-latest 只有 python（无 python3）。
       - name: Register app release
         if: inputs.publish
-        continue-on-error: true
         shell: bash
         env:
-          TEST_RELEASE_PUBLISH_TOKEN: ${{ secrets.TEST_RELEASE_PUBLISH_TOKEN }}
-          PROD_RELEASE_PUBLISH_TOKEN: ${{ secrets.PROD_RELEASE_PUBLISH_TOKEN }}
+          RELEASE_PUBLISH_TOKEN: ${{ secrets.RELEASE_PUBLISH_TOKEN }}
           SETUP_URL: ${{ steps.release.outputs.setup_url }}
         run: |
+          : "${RELEASE_PUBLISH_TOKEN:?Missing RELEASE_PUBLISH_TOKEN}"
           exec 3>&1 >"$RUNNER_TEMP/client-build.log" 2>&1
           status=$([ "$ENV_LABEL" = prod ] && echo inactive || echo active)
-          python "$CI_SCRIPTS/register_app_release.py" --env "$ENV_LABEL" \
+          python .release-tools/apps/mobile/scripts/ci/register_app_release.py --env "$ENV_LABEL" \
             --platform windows --channel sideload --status "$status" \
             --version "$BUILD_NAME" --build "$BUILD_NUMBER" \
             --file "$DIST_DIR/${{ steps.version.outputs.setup_name }}" \
-            --download-url "$SETUP_URL"
-
-
-      - name: Refresh release history
-        if: success()
-        continue-on-error: true
-        env:
-          TEST_RELEASE_PUBLISH_TOKEN: ${{ secrets.TEST_RELEASE_PUBLISH_TOKEN }}
-          PROD_RELEASE_PUBLISH_TOKEN: ${{ secrets.PROD_RELEASE_PUBLISH_TOKEN }}
-          AGREEMENTS_SSH_PRIVATE_KEY: ${{ secrets.AGREEMENTS_SSH_PRIVATE_KEY }}
-          AGREEMENTS_HOST: ${{ secrets.AGREEMENTS_HOST }}
-          RELEASE_HISTORY_SEED: docs/agreements/releases.seed.json
-        run: |
-          : "${AGREEMENTS_SSH_PRIVATE_KEY:?}" "${AGREEMENTS_HOST:?}"
-          # 拉取主仓库 docs/agreements（脚本和 seed 文件）到临时目录
-          tmp_docs="$RUNNER_TEMP/ruslink-agreements"
-          git clone --depth 1 --filter=blob:none --sparse             https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/smartcoollib/RusLink.git             "$tmp_docs" 2>/dev/null
-          cd "$tmp_docs"
-          git sparse-checkout set docs/agreements apps/mobile/scripts/ci
-          # 生成 releases.json
-          TEST_RELEASE_PUBLISH_TOKEN="$TEST_RELEASE_PUBLISH_TOKEN"           PROD_RELEASE_PUBLISH_TOKEN="$PROD_RELEASE_PUBLISH_TOKEN"           RELEASE_HISTORY_SEED="$RELEASE_HISTORY_SEED"           python3 apps/mobile/scripts/ci/generate_release_history.py --output docs/agreements/releases.json
-          # rsync 到 doc 站
-          mkdir -p ~/.ssh
-          printf '%s' "$AGREEMENTS_SSH_PRIVATE_KEY" > ~/.ssh/zl_agree && chmod 600 ~/.ssh/zl_agree
-          ssh-keyscan -H "$AGREEMENTS_HOST" >> ~/.ssh/known_hosts 2>/dev/null
-          rsync -rlc --exclude '.DS_Store' -e "ssh -i ~/.ssh/zl_agree"             docs/agreements/releases.json "root@$AGREEMENTS_HOST:/"
-          echo "releases.json synced"
+            --download-url "$SETUP_URL" || {
+              echo '::error::Windows 版本登记失败' >&3
+              exit 1
+            }
 
       - name: Send success notification
         if: inputs.publish && success()
