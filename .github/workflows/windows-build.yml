@@ -132,7 +132,7 @@ jobs:
           } *> (Join-Path $env:RUNNER_TEMP "client-build.log")
 
       - name: Setup Flutter
-        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2，支持独立配置 pub-cache
+        uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0，缺少 unzip 时使用 Windows 自带的 tar.exe
         with:
           # 锁定与本地开发一致的版本。3.47 起 Windows 引擎默认启用 Impeller，
           # 聊天图片窗口（desktop_multi_window 子引擎）与主引擎共用 ANGLE display，
