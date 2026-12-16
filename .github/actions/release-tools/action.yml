@@ -11,7 +11,7 @@ runs:
       with:
         repository: smartcoollib/RusLink
         # 仅在审核发布工具的改动后更新，不使用打包请求传入的 source_sha。
-        ref: fbc8f67b17ab234b5a553d5e623fc0da1a01636c
+        ref: 8119b6b28b75b4eb9cc144a83552d8435a9a5abd
         ssh-key: ${{ inputs.source-key }}
         persist-credentials: false
         path: .release-tools

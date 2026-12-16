@@ -185,12 +185,12 @@ jobs:
       # 在对应环境「版本发布」登记版本：
       # - sideload（dmg 应用内更新）：test 直接启用；prod 登记为 inactive，
       #   由管理员在 OMS 确认后启用（可同时设置强制更新）。同 build 重新打包只刷新安装包信息。
-      # - store（Mac App Store）：inactive 草稿，上架后在 OMS 启用；同 build 已存在则不改动。
+      # - store（Mac App Store）仅生产环境登记草稿。测试环境只分发 DMG。
       - name: Register app release
         if: inputs.publish
         env:
           RELEASE_PUBLISH_TOKEN: ${{ secrets.RELEASE_PUBLISH_TOKEN }}
-          MACOS_STORE_URL: ${{ secrets.MACOS_STORE_URL }}
+          MACOS_STORE_URL: ${{ inputs.environment == 'prod' && secrets.MACOS_STORE_URL || '' }}
           DMG_URL: ${{ steps.qiniu.outputs.dmg_url }}
         run: |
           : "${RELEASE_PUBLISH_TOKEN:?Missing RELEASE_PUBLISH_TOKEN}"
@@ -202,8 +202,10 @@ jobs:
             --version "$BUILD_NAME" --build "$BUILD_NUMBER" \
             --file "$DIST_DIR/${{ steps.build.outputs.dmg_name }}" \
             --download-url "$DMG_URL" || rc=1
-          python3 .release-tools/apps/mobile/scripts/ci/register_app_release.py --env "$ENV_LABEL" \
-            --platform macos --status inactive --version "$BUILD_NAME" --build "$BUILD_NUMBER" || rc=1
+          if [ "$ENV_LABEL" = prod ]; then
+            python3 .release-tools/apps/mobile/scripts/ci/register_app_release.py --env "$ENV_LABEL" \
+              --platform macos --channel store --status inactive --version "$BUILD_NAME" --build "$BUILD_NUMBER" || rc=1
+          fi
           if (( rc )); then
             echo '::error::macOS 版本登记失败' >&3
             exit 1
