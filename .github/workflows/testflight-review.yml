@@ -3,9 +3,9 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 核查或提交已核验的 TestFlight 1.0.8 (66)
+        description: 只读核查 TestFlight 1.0.8 (67)
         type: choice
-        options: [inspect, submit-1.0.8-66]
+        options: [inspect]
         default: inspect
         required: true
 
@@ -26,7 +26,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: smartcoollib/RusLink
-          ref: 014c20ec915a96b8a53c072c40b2d74e16dcea47
+          ref: 64bbecb13bf177f10b246afa57570a757cdb81e6
           ssh-key: ${{ secrets.RUSLINK_SOURCE_KEY }}
           persist-credentials: false
           sparse-checkout: |
@@ -38,5 +38,5 @@ jobs:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
           ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
-          MODE: ${{ inputs.mode }}
+          MODE: inspect
         run: node apps/mobile/scripts/ci/review_testflight.cjs
