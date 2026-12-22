@@ -3,9 +3,9 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 核查或提交本次已授权的测试构建
+        description: 核查或提交已核验的 TestFlight 1.0.8 (65)
         type: choice
-        options: [inspect, submit-1.0.8-64, inspect-1.0.8-65]
+        options: [inspect, submit-1.0.8-65]
         default: inspect
         required: true
 
@@ -26,8 +26,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: smartcoollib/RusLink
-          # 65 仅开放只读核查，已有操作仍指向原来审核过的脚本。
-          ref: ${{ inputs.mode == 'inspect-1.0.8-65' && '0050cf45c557d199fdf9579042554f108572cea2' || '78785640062cf6e629274ce9ff7df7b19ad7e763' }}
+          ref: 0050cf45c557d199fdf9579042554f108572cea2
           ssh-key: ${{ secrets.RUSLINK_SOURCE_KEY }}
           persist-credentials: false
           sparse-checkout: |
