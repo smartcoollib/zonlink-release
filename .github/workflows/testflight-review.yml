@@ -27,7 +27,7 @@ jobs:
         with:
           repository: smartcoollib/RusLink
           # 65 仅开放只读核查，已有操作仍指向原来审核过的脚本。
-          ref: ${{ inputs.mode == 'inspect-1.0.8-65' && '9ff92ef300ae066a593eded5666270ac1fbb4558' || '78785640062cf6e629274ce9ff7df7b19ad7e763' }}
+          ref: ${{ inputs.mode == 'inspect-1.0.8-65' && '0050cf45c557d199fdf9579042554f108572cea2' || '78785640062cf6e629274ce9ff7df7b19ad7e763' }}
           ssh-key: ${{ secrets.RUSLINK_SOURCE_KEY }}
           persist-credentials: false
           sparse-checkout: |
