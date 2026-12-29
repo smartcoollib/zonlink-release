@@ -1,6 +1,16 @@
 name: iOS Build and TestFlight
 on:
   workflow_call:
+    outputs:
+      ipa_version:
+        description: IPA 实际版本
+        value: ${{ jobs.build.outputs.ipa_version }}
+      ipa_build:
+        description: TestFlight 实际构建号
+        value: ${{ jobs.build.outputs.ipa_build }}
+      ipa_environment:
+        description: IPA 内的 APP_ENV
+        value: ${{ jobs.build.outputs.ipa_environment }}
     inputs:
       publish:
         type: boolean
@@ -28,6 +38,10 @@ concurrency:
 
 jobs:
   build:
+    outputs:
+      ipa_version: ${{ steps.package.outputs.ipa_version }}
+      ipa_build: ${{ steps.package.outputs.ipa_build }}
+      ipa_environment: ${{ steps.package.outputs.ipa_environment }}
     environment: client-release
     runs-on: macos-15
     timeout-minutes: 45
@@ -224,6 +238,12 @@ jobs:
           actual_name=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Info.plist")
           actual_build=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Info.plist")
           [ "$actual_name" = "$BUILD_NAME" ] && [ "$actual_build" = "$BUILD_NUMBER" ] || { echo '::error::IPA 版本被导出工具覆盖'; exit 1; }
+          # 只传递包内校验通过的值。构建号可能已由 Fastlane 递增。
+          {
+            echo "ipa_version=$actual_name"
+            echo "ipa_build=$actual_build"
+            echo "ipa_environment=$actual"
+          } >> "$GITHUB_OUTPUT"
           rm -rf "$verify"
           name="zonelink-${ENV_LABEL}-v${BUILD_NAME}-${BUILD_NUMBER}-r${GITHUB_RUN_NUMBER}-a${GITHUB_RUN_ATTEMPT}-ios.ipa"
           cp "${ipa_files[0]}" "$DIST_DIR/$name"

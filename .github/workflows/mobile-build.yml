@@ -27,6 +27,10 @@ on:
         description: 上传产物并登记版本（关闭时仅构建和验证签名）
         type: boolean
         default: true
+      testflight_external:
+        description: iOS 测试包上传后提交 TestFlight 外测并关联现有公开组（生产包不适用）
+        type: boolean
+        default: true
       build_name:
         description: 版本号，留空使用 pubspec.yaml
         type: string
@@ -156,9 +160,51 @@ jobs:
       build_name: ${{ inputs.build_name || '' }}
       build_number: ${{ inputs.build_number || '' }}
 
+  # 单独运行外测，重试失败任务时复用已上传的包。仅从已验证的 iOS 任务接收版本。
+  testflight:
+    name: TestFlight external testing
+    needs: [prepare, ios]
+    if: >-
+      ${{ github.repository == 'smartcoollib/zonlink-release' && github.ref == 'refs/heads/main' &&
+          inputs.publish && inputs.testflight_external && inputs.source_branch == 'test' &&
+          needs.prepare.outputs.environment == 'test' && needs.ios.result == 'success' }}
+    environment: client-release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    concurrency:
+      group: testflight-beta-review
+      cancel-in-progress: false
+      queue: max
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: smartcoollib/RusLink
+          # 审核脚本与待打包的应用源码隔离。
+          ref: d443f6211083266daf173d749bca487a17666be1
+          ssh-key: ${{ secrets.RUSLINK_SOURCE_KEY }}
+          persist-credentials: false
+          sparse-checkout: |
+            /apps/mobile/scripts/ci/review_testflight.cjs
+            /apps/mobile/scripts/ci/testflight_link.cjs
+          sparse-checkout-cone-mode: false
+      - name: Verify and distribute the uploaded test build
+        env:
+          SOURCE_BRANCH: ${{ inputs.source_branch }}
+          ENV_LABEL: ${{ needs.prepare.outputs.environment }}
+          IPA_ENV: ${{ needs.ios.outputs.ipa_environment }}
+          IPA_VERSION: ${{ needs.ios.outputs.ipa_version }}
+          IPA_BUILD: ${{ needs.ios.outputs.ipa_build }}
+          MODE: submit-${{ needs.ios.outputs.ipa_version }}-${{ needs.ios.outputs.ipa_build }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+        run: node apps/mobile/scripts/ci/review_testflight.cjs
+
   # 等所有选中的平台都完成登记。部分平台失败时，仍刷新已发布的记录。
   release-history:
-    needs: [prepare, android, ios, macos, windows]
+    needs: [prepare, android, ios, macos, windows, testflight]
     if: >-
       ${{ !cancelled() && inputs.publish && needs.prepare.result == 'success' &&
           (needs.prepare.outputs.android == 'true' || needs.prepare.outputs.ios == 'true' ||
